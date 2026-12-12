@@ -7,9 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.0.0)'
+        description: 'Release tag (e.g. v0.1.0)'
         required: true
         type: string
+      android_only:
+        description: 'Build & attach Android APK only to existing release tag'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -35,6 +40,7 @@ jobs:
   release-desktop:
     name: Build Desktop (${{ matrix.label }})
     needs: verify-gate
+    if: ${{ github.event.inputs.android_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -84,6 +90,7 @@ jobs:
   release-android:
     name: Build & Sign Android (.apk)
     needs: [verify-gate, release-desktop]
+    if: ${{ !failure() && !cancelled() && needs.verify-gate.result == 'success' && (needs.release-desktop.result == 'success' || needs.release-desktop.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -121,21 +128,41 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          APK_IN=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          APK_IN=$(find src-tauri/gen/android/app/build/outputs/apk -name "*universal*.apk" | head -n 1)
+          if [ -z "$APK_IN" ]; then
+            APK_IN=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          fi
+          echo "Found APK: $APK_IN"
+          BUILD_TOOLS_DIR="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
           mkdir -p release-android
+          "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$APK_IN" release-android/aligned.apk
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
             echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > keystore.jks
-            "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | tail -n 1)/apksigner" sign \
+            "$BUILD_TOOLS_DIR/apksigner" sign \
               --ks keystore.jks \
               --ks-key-alias "$ANDROID_KEY_ALIAS" \
               --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
               --key-pass "pass:$ANDROID_KEY_PASSWORD" \
               --out release-android/AuriTolk-release.apk \
-              "$APK_IN"
+              release-android/aligned.apk
             rm -f keystore.jks
           else
-            cp "$APK_IN" release-android/AuriTolk-release.apk
+            # Sign with an ephemeral self-signed key so the APK is immediately installable on Android
+            keytool -genkeypair -v -keystore ephemeral.jks -storetype PKCS12 \
+              -keyalg RSA -keysize 2048 -validity 3650 \
+              -alias auritolk -storepass auritolk-temp -keypass auritolk-temp \
+              -dname "CN=AuriTolk, O=AuriTolk, C=US"
+            "$BUILD_TOOLS_DIR/apksigner" sign \
+              --ks ephemeral.jks \
+              --ks-key-alias auritolk \
+              --ks-pass pass:auritolk-temp \
+              --key-pass pass:auritolk-temp \
+              --out release-android/AuriTolk-release.apk \
+              release-android/aligned.apk
+            rm -f ephemeral.jks
           fi
+          rm -f release-android/aligned.apk
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose release-android/AuriTolk-release.apk
           sha256sum release-android/AuriTolk-release.apk > release-android/AuriTolk-release.apk.sha256
       - name: Upload Signed APK & SHA-256 to GitHub Release
         env:
@@ -150,6 +177,7 @@ jobs:
   deploy-iphone-pwa:
     name: Deploy iPhone Offline PWA ($0 GitHub Pages)
     needs: verify-gate
+    if: ${{ github.event.inputs.android_only != 'true' }}
     runs-on: ubuntu-latest
     environment:
       name: github-pages

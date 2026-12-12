@@ -2,4 +2,6 @@
 <paths>
     <cache-path name="auritolk_updates" path="auritolk-updates/" />
     <cache-path name="auritolk_share" path="auritolk-share/" />
+    <files-path name="files" path="." />
+    <external-files-path name="external_files" path="." />
 </paths>

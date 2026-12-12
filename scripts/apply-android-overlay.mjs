@@ -53,6 +53,18 @@ export function applyAndroidOverlay(projectRoot = process.cwd()) {
     }
 
     if (!manifest.includes('AuriTolkWidgetProvider')) {
+      const providerBlock = manifest.includes('androidx.core.content.FileProvider')
+        ? ''
+        : `
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="\${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>`;
       const componentsBlock = `
         <service
             android:name=".AuriTolkAudioService"
@@ -69,17 +81,7 @@ export function applyAndroidOverlay(projectRoot = process.cwd()) {
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/auritolk_widget_info" />
-        </receiver>
-
-        <provider
-            android:name="androidx.core.content.FileProvider"
-            android:authorities="\${applicationId}.fileprovider"
-            android:exported="false"
-            android:grantUriPermissions="true">
-            <meta-data
-                android:name="android.support.FILE_PROVIDER_PATHS"
-                android:resource="@xml/file_paths" />
-        </provider>
+        </receiver>${providerBlock}
     </application>`;
       manifest = manifest.replace('</application>', componentsBlock);
     }

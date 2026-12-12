@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.IBinder
 
@@ -91,13 +92,13 @@ class AuriTolkAudioService : Service() {
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .addAction(
-                Notification.Action.Builder(null, "Pause", actionPendingIntent(ACTION_PAUSE, 1)).build()
+                Notification.Action.Builder(null as Icon?, "Pause", actionPendingIntent(ACTION_PAUSE, 1)).build()
             )
             .addAction(
-                Notification.Action.Builder(null, "Pin", actionPendingIntent(ACTION_PIN, 2)).build()
+                Notification.Action.Builder(null as Icon?, "Pin", actionPendingIntent(ACTION_PIN, 2)).build()
             )
             .addAction(
-                Notification.Action.Builder(null, "Stop", actionPendingIntent(ACTION_STOP, 3)).build()
+                Notification.Action.Builder(null as Icon?, "Stop", actionPendingIntent(ACTION_STOP, 3)).build()
             )
             .build()
     }

@@ -3,8 +3,10 @@ import type { UpdaterAdapter } from '../types';
 import type { UpdateCheckResult } from '../../core/types';
 
 export interface ReleaseManifest {
-  version: string;
+  version?: string;
+  tag_name?: string;
   notes?: string;
+  body?: string;
   platforms?: Record<string, { signature?: string; url?: string }>;
 }
 
@@ -32,6 +34,7 @@ export function isTrustedReleaseManifestUrl(url: string): boolean {
     return (
       parsed.protocol === 'https:' &&
       (parsed.hostname === 'github.com' ||
+        parsed.hostname === 'api.github.com' ||
         parsed.hostname === 'objects.githubusercontent.com' ||
         parsed.hostname.endsWith('.github.io'))
     );
@@ -75,12 +78,17 @@ export class OfflineFirstUpdaterAdapter implements UpdaterAdapter {
         throw new Error(`HTTP ${response.status}`);
       }
       const manifest = (await response.json()) as ReleaseManifest;
-      const latestVersion = (manifest.version ?? currentVersion).replace(/^v/i, '');
+      const latestVersion = (manifest.version ?? manifest.tag_name ?? currentVersion).replace(/^v/i, '');
       const hasSignatures = Boolean(
         manifest.platforms &&
           Object.values(manifest.platforms).some((p) => Boolean(p.signature && p.url)),
       );
       const updateAvailable = compareSemver(currentVersion, latestVersion) > 0;
+      const summaryNotes =
+        manifest.notes ??
+        (updateAvailable
+          ? `AuriTolk v${latestVersion} is available (downloaded models and encrypted vault stay intact).`
+          : `You are up to date on v${currentVersion}.`);
 
       return {
         checkedAtMs: now,
@@ -88,11 +96,7 @@ export class OfflineFirstUpdaterAdapter implements UpdaterAdapter {
         latestVersion,
         updateAvailable,
         channel: caps.updateChannel,
-        releaseNotes:
-          manifest.notes ??
-          (updateAvailable
-            ? `AuriTolk v${latestVersion} is available (downloaded models and encrypted vault stay intact).`
-            : `You are up to date on v${currentVersion}.`),
+        releaseNotes: summaryNotes,
         signatureVerified: hasSignatures || caps.updateChannel === 'pwa-service-worker',
       };
     } catch {

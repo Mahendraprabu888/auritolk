@@ -13,7 +13,7 @@ import {
   type WipeVerificationReport,
 } from '../../core/types';
 import type { TtsAdapter, TtsSpeakOptions, VaultAdapter } from '../types';
-import type { AntiEchoGate } from '../web-pwa/antiEchoTts';
+import { getAndroidNativeBridge, type AntiEchoGate } from '../web-pwa/antiEchoTts';
 
 export function isTauriRuntime(): boolean {
   return (
@@ -127,7 +127,19 @@ export class DesktopTauriVault implements VaultAdapter {
   }
 
   async inspectStorage(): Promise<StorageBreakdown> {
-    return invoke<NativeStorageBreakdownDto>('vault_inspect_storage');
+    const [nativeBreakdown, installed] = await Promise.all([
+      invoke<NativeStorageBreakdownDto>('vault_inspect_storage'),
+      this.listInstalledModels(),
+    ]);
+    const trackedModels = installed.filter(
+      (m) => m.storageBackend !== 'native-os' && !m.modelId.includes('piper'),
+    );
+    const trackedVoices = installed.filter((m) => m.modelId.includes('piper'));
+    return {
+      ...nativeBreakdown,
+      installedModelCount: Math.max(nativeBreakdown.installedModelCount, trackedModels.length),
+      installedVoiceCount: Math.max(nativeBreakdown.installedVoiceCount, trackedVoices.length),
+    };
   }
 
   async wipeEverything(): Promise<WipeVerificationReport> {
@@ -180,6 +192,7 @@ export async function syncNativePrivacyShield(
   antiCaptureEnabled: boolean,
   neutralTitleActive: boolean,
 ): Promise<void> {
+  getAndroidNativeBridge()?.setAntiCapture?.(antiCaptureEnabled);
   if (!isTauriRuntime()) return;
   await invoke('privacy_set_anti_capture', { enabled: antiCaptureEnabled });
   await invoke('privacy_set_neutral_title', { active: neutralTitleActive });

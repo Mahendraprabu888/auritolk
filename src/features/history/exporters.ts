@@ -1,3 +1,4 @@
+import { getAndroidNativeBridge } from '../../adapters/web-pwa/antiEchoTts';
 import { getLanguageByCode } from '../../core/languages';
 import type { ExportArtifact, ExportFormat, MeetingSession } from '../../core/types';
 
@@ -501,8 +502,18 @@ export function exportMeeting(session: MeetingSession, format: ExportFormat): Ex
   }
 }
 
+function uint8ToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x2000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
 /**
- * Shares via native iOS/Android Share Sheet (Web Share Level 2) when available,
+ * Shares via native Android FileProvider Share Sheet, iOS/Web Share Level 2 when available,
  * otherwise triggers an atomic browser download and immediately revokes the Blob URL
  * so zero temporary files remain cached in memory.
  */
@@ -510,6 +521,16 @@ export async function shareOrDownloadArtifact(
   artifact: ExportArtifact,
   preferNativeShare = true,
 ): Promise<'shared' | 'downloaded'> {
+  const androidBridge = getAndroidNativeBridge();
+  if (androidBridge?.shareOrSaveFile) {
+    const ok = androidBridge.shareOrSaveFile(
+      artifact.filename,
+      artifact.mimeType,
+      uint8ToBase64(artifact.bytes),
+    );
+    if (ok) return 'shared';
+  }
+
   const safeCopy = new Uint8Array(new ArrayBuffer(artifact.bytes.byteLength));
   safeCopy.set(artifact.bytes);
   const blob = new Blob([safeCopy], { type: artifact.mimeType });
@@ -549,10 +570,29 @@ export async function copySummaryWithPrivacy(
   onCleared?: () => void,
 ): Promise<{ copied: boolean; cancelAutoClear: () => void }> {
   const text = buildRichSummaryText(session);
+  const androidBridge = getAndroidNativeBridge();
+  if (androidBridge?.copyConcealed) {
+    const copied = androidBridge.copyConcealed(session.title || 'AuriTolk Summary', text);
+    if (copied) {
+      if (autoClearSeconds <= 0) {
+        return { copied: true, cancelAutoClear: () => undefined };
+      }
+      const timer = setTimeout(() => {
+        androidBridge.copyConcealed?.('AuriTolk', '');
+        onCleared?.();
+      }, autoClearSeconds * 1000);
+      return { copied: true, cancelAutoClear: () => clearTimeout(timer) };
+    }
+  }
+
   if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
     return { copied: false, cancelAutoClear: () => undefined };
   }
-  await navigator.clipboard.writeText(text);
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    return { copied: false, cancelAutoClear: () => undefined };
+  }
   if (autoClearSeconds <= 0) {
     return { copied: true, cancelAutoClear: () => undefined };
   }

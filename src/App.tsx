@@ -21,7 +21,11 @@ import {
 } from './adapters/desktop-tauri/bridge';
 import { detectPlatform, parseQuickActionRoute } from './adapters/platform';
 import type { TtsAdapter, VaultAdapter } from './adapters/types';
-import { AntiEchoGate, OfflineWebSpeechTtsAdapter } from './adapters/web-pwa/antiEchoTts';
+import {
+  AntiEchoGate,
+  OfflineWebSpeechTtsAdapter,
+  getAndroidNativeBridge,
+} from './adapters/web-pwa/antiEchoTts';
 import { OfflineFirstUpdaterAdapter } from './adapters/web-pwa/updater';
 import { EncryptedWebVault } from './adapters/web-pwa/vault';
 import { AppLockOverlay } from './components/AppLockOverlay';
@@ -45,7 +49,7 @@ import { VoiceInterpreterView } from './features/interpreter/VoiceInterpreterVie
 import { MeetingStudioView } from './features/meeting/MeetingStudioView';
 import { ModelsPrivacyView } from './features/models/ModelsPrivacyView';
 
-const APP_VERSION = '0.1.0';
+const APP_VERSION = '0.1.1';
 
 const NAV_ITEMS: Array<{ id: AppTab; label: string; shortLabel: string; icon: typeof Radio }> = [
   { id: 'meeting', label: 'Live Meeting', shortLabel: 'Meeting', icon: Radio },
@@ -62,14 +66,21 @@ export function App() {
     () => (capabilities.isTauriNative ? new DesktopTauriVault() : new EncryptedWebVault()),
     [capabilities.isTauriNative],
   );
-  const updater = useMemo(() => new OfflineFirstUpdaterAdapter(), []);
+  const updater = useMemo(
+    () =>
+      new OfflineFirstUpdaterAdapter(
+        'https://api.github.com/repos/Mahendraprabu888/auritolk/releases/latest',
+      ),
+    [],
+  );
   const antiEchoGate = useMemo(() => new AntiEchoGate(200), []);
   const ttsAdapter: TtsAdapter = useMemo(
     () =>
-      capabilities.isTauriNative
+      capabilities.isTauriNative &&
+      (capabilities.platform === 'macos' || capabilities.platform === 'windows')
         ? new DesktopTauriTtsAdapter(antiEchoGate)
         : new OfflineWebSpeechTtsAdapter(antiEchoGate),
-    [antiEchoGate, capabilities.isTauriNative],
+    [antiEchoGate, capabilities.isTauriNative, capabilities.platform],
   );
 
   const [activeTab, setActiveTab] = useState<AppTab>('meeting');
@@ -127,15 +138,14 @@ export function App() {
     });
   }, [refreshVaultState]);
 
-  // Handle PWA Service Worker silent background update toast
+  // Handle PWA Service Worker silent background update toast (web/iPhone PWA only; native Tauri bundles offline assets)
   useEffect(() => {
+    if (capabilities.isTauriNative) return;
     swControllerRef.current = registerAuriTolkSw(() => setPwaUpdateReady(true));
-  }, []);
+  }, [capabilities.isTauriNative]);
 
-  // Resolve Widget & iPhone Shortcut deep links (/?quick=meeting|interpreter|bridge|latest)
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const route = parseQuickActionRoute(window.location.search);
+  const applyQuickAction = useCallback((actionName: string) => {
+    const route = parseQuickActionRoute(`?quick=${encodeURIComponent(actionName)}`);
     if (!route) return;
     setActiveTab(route.tab);
     if (route.tab === 'meeting' && route.autoStart) setMeetingAutoStart((c) => c + 1);
@@ -143,6 +153,33 @@ export function App() {
     if (route.tab === 'bridge' && route.openScanner) setBridgeScannerTrigger((c) => c + 1);
     if (route.tab === 'history' && route.openLatest) setHistoryLatestTrigger((c) => c + 1);
   }, []);
+
+  // Resolve Widget & iPhone Shortcut deep links (/?quick=meeting|interpreter|bridge|latest) and Android Widget intents
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const urlRoute = parseQuickActionRoute(window.location.search);
+    if (urlRoute) {
+      setActiveTab(urlRoute.tab);
+      if (urlRoute.tab === 'meeting' && urlRoute.autoStart) setMeetingAutoStart((c) => c + 1);
+      if (urlRoute.tab === 'interpreter' && urlRoute.autoStart) setInterpreterAutoStart((c) => c + 1);
+      if (urlRoute.tab === 'bridge' && urlRoute.openScanner) setBridgeScannerTrigger((c) => c + 1);
+      if (urlRoute.tab === 'history' && urlRoute.openLatest) setHistoryLatestTrigger((c) => c + 1);
+    }
+
+    const pendingAndroidQuick = getAndroidNativeBridge()?.consumePendingQuickAction?.();
+    if (pendingAndroidQuick) {
+      applyQuickAction(pendingAndroidQuick);
+    }
+
+    const onAndroidQuick = (event: Event) => {
+      const detail = (event as CustomEvent<string>).detail;
+      if (typeof detail === 'string' && detail.trim()) {
+        applyQuickAction(detail.trim());
+      }
+    };
+    window.addEventListener('auritolk-quick-action', onAndroidQuick);
+    return () => window.removeEventListener('auritolk-quick-action', onAndroidQuick);
+  }, [applyQuickAction]);
 
   // Neutral Window Title & Native Desktop Anti-Capture Shield sync
   useEffect(() => {
@@ -323,7 +360,7 @@ export function App() {
               onToggleFloatingBar={() => {
                 const next = !floatingBarOpen;
                 setFloatingBarOpen(next);
-                if (capabilities.isTauriNative) {
+                if (capabilities.isTauriNative && capabilities.supportsFloatingOverlay) {
                   void toggleNativeFloatingWindow(next);
                 }
               }}

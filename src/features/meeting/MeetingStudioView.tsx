@@ -161,14 +161,14 @@ export function MeetingStudioView({
     if (status !== 'live') return;
     const interval = setInterval(() => {
       setElapsedMs((prev) => prev + 1000);
-      if (audioMode === 'earbuds-loopback') {
+      if (capabilities.supportsSystemLoopback && audioMode === 'earbuds-loopback') {
         setSystemLevel(0.18 + Math.random() * 0.45);
       } else {
         setSystemLevel(0);
       }
     }, 1000);
     return () => clearInterval(interval);
-  }, [status, audioMode]);
+  }, [status, audioMode, capabilities.supportsSystemLoopback]);
 
   useEffect(() => {
     return () => {
@@ -373,13 +373,15 @@ export function MeetingStudioView({
             >
               <Volume2 size={14} /> {earbudDubbing ? 'Earbud Dub ON' : 'Earbud Dub'}
             </button>
-            <button
-              type="button"
-              className={`btn btn-sm ${floatingBarOpen ? 'btn-primary' : ''}`}
-              onClick={onToggleFloatingBar}
-            >
-              <Layers size={14} /> Floating Bar
-            </button>
+            {capabilities.supportsFloatingOverlay && (
+              <button
+                type="button"
+                className={`btn btn-sm ${floatingBarOpen ? 'btn-primary' : ''}`}
+                onClick={onToggleFloatingBar}
+              >
+                <Layers size={14} /> Floating Bar
+              </button>
+            )}
           </div>
         </div>
 
@@ -392,7 +394,9 @@ export function MeetingStudioView({
               onChange={(e) => setAudioMode(e.target.value as AudioMode)}
             >
               <option value="earbuds-loopback">
-                Earbuds / Wired Loopback (You + Meeting)
+                {capabilities.supportsSystemLoopback
+                  ? 'Earbuds / Wired Loopback (You + Meeting)'
+                  : 'Earbuds / Wired Loopback (Desktop — use LAN Bridge on mobile)'}
               </option>
               <option value="device-speaker">Device Speaker (Single Mic, Echo-Safe)</option>
               <option value="lan-bridge">Local Wi-Fi Bridge (Paired Device)</option>

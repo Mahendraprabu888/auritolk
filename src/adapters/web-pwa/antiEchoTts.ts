@@ -68,6 +68,21 @@ export class AntiEchoGate {
   }
 }
 
+export interface AndroidNativeBridge {
+  speak?: (text: string, bcp47: string, rate: number) => boolean;
+  stopTts?: () => void;
+  setAntiCapture?: (enabled: boolean) => void;
+  copyConcealed?: (label: string, text: string) => boolean;
+  shareOrSaveFile?: (filename: string, mimeType: string, base64Data: string) => boolean;
+  consumePendingQuickAction?: () => string;
+}
+
+export function getAndroidNativeBridge(): AndroidNativeBridge | null {
+  if (typeof window === 'undefined') return null;
+  const bridge = (window as unknown as { __AURITOLK_ANDROID__?: AndroidNativeBridge }).__AURITOLK_ANDROID__;
+  return bridge ?? null;
+}
+
 export class OfflineWebSpeechTtsAdapter implements TtsAdapter {
   private readonly antiEchoGate: AntiEchoGate;
 
@@ -76,11 +91,37 @@ export class OfflineWebSpeechTtsAdapter implements TtsAdapter {
   }
 
   isSupported(): boolean {
+    if (getAndroidNativeBridge()?.speak) return true;
     return typeof window !== 'undefined' && 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined';
   }
 
   speak(options: TtsSpeakOptions): Promise<void> {
-    if (!this.isSupported() || !options.text.trim()) {
+    if (!options.text.trim()) {
+      return Promise.resolve();
+    }
+
+    const androidBridge = getAndroidNativeBridge();
+    if (androidBridge?.speak) {
+      const lang = getLanguageByCode(options.languageCode);
+      const rate = Math.min(1.5, Math.max(0.7, options.rate ?? 1.0));
+      this.antiEchoGate.engageForPlayback();
+      options.onStart?.();
+      const spoken = androidBridge.speak(options.text, lang.bcp47, rate);
+      if (spoken) {
+        const estimatedMs = Math.min(8000, Math.max(700, Math.round((options.text.length * 65) / rate)));
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            this.antiEchoGate.releaseAfterTail();
+            options.onEnd?.();
+            resolve();
+          }, estimatedMs);
+        });
+      }
+      this.antiEchoGate.releaseAfterTail();
+      options.onEnd?.();
+    }
+
+    if (typeof window === 'undefined' || !('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined') {
       return Promise.resolve();
     }
 
@@ -118,7 +159,8 @@ export class OfflineWebSpeechTtsAdapter implements TtsAdapter {
   }
 
   stop(): void {
-    if (this.isSupported()) {
+    getAndroidNativeBridge()?.stopTts?.();
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
     this.antiEchoGate.forceReset();

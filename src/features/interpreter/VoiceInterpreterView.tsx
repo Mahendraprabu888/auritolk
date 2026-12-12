@@ -104,6 +104,8 @@ export function VoiceInterpreterView({
       setMicLevel(antiEchoGate.isMicMuted() ? 0 : level);
     });
     if (!res.ok) {
+      setListeningSide('idle');
+      setMicLevel(0);
       setMicNotice(
         `Microphone unavailable (${res.error ?? 'permission blocked'}). Use the offline translation test controls below to verify spoken output and Anti-Echo gating.`,
       );

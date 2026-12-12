@@ -537,7 +537,10 @@ dialog.modal-dialog {
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
   padding: 22px;
-  width: min(620px, calc(100vw - 28px));
+  width: min(620px, calc(100vw - 24px));
+  max-height: min(88dvh, 760px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   box-shadow: var(--shadow);
 }
 
@@ -576,7 +579,22 @@ dialog.modal-dialog::backdrop {
   }
 
   .main-area {
-    padding: 14px 14px 24px;
+    padding: 14px 12px 24px;
+  }
+
+  .card {
+    padding: 14px;
+  }
+
+  dialog.modal-dialog {
+    padding: 16px;
+  }
+
+  .floating-bar {
+    bottom: calc(82px + env(safe-area-inset-bottom));
+    right: 12px;
+    left: 12px;
+    width: auto;
   }
 
   .studio-grid,

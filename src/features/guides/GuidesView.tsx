@@ -37,7 +37,16 @@ export function GuidesView({ capabilities, onRerunWizard }: GuidesViewProps) {
     });
   }, [query, selectedOs]);
 
-  const baseUrl = typeof window !== 'undefined' ? window.location.origin : 'https://auritolk.local';
+  const baseUrl = useMemo(() => {
+    const defaultPwaBase = 'https://mahendraprabu888.github.io/auritolk';
+    if (typeof window === 'undefined') return defaultPwaBase;
+    const { origin, pathname, hostname } = window.location;
+    if (!origin || origin === 'null' || hostname === 'tauri.localhost' || hostname.endsWith('.localhost')) {
+      return defaultPwaBase;
+    }
+    const cleanPath = pathname.replace(/index\.html$/, '').replace(/\/+$/, '');
+    return `${origin}${cleanPath}`;
+  }, []);
   const quickLinks = [
     { label: '1-Tap Start Live Meeting', url: `${baseUrl}/?quick=meeting` },
     { label: '1-Tap Voice-to-Voice Interpreter', url: `${baseUrl}/?quick=interpreter` },

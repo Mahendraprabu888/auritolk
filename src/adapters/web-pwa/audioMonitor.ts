@@ -15,16 +15,32 @@ export class LiveAudioMonitor {
       return { ok: false, error: 'Microphone API unavailable in this browser context.' };
     }
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-        video: false,
-      });
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      try {
+        this.stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+          video: false,
+        });
+      } catch (constraintErr) {
+        const errName = constraintErr instanceof Error ? constraintErr.name : '';
+        if (errName === 'OverconstrainedError' || errName === 'NotReadableError' || errName === 'TypeError') {
+          // Fallback for Bluetooth earbuds / mobile WebViews that reject DSP constraints
+          this.stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        } else {
+          throw constraintErr;
+        }
+      }
+
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.audioCtx = new AudioCtx();
+      if (this.audioCtx.state === 'suspended') {
+        await this.audioCtx.resume();
+      }
       const source = this.audioCtx.createMediaStreamSource(this.stream);
       this.analyser = this.audioCtx.createAnalyser();
       this.analyser.fftSize = 512;
@@ -47,9 +63,23 @@ export class LiveAudioMonitor {
       return { ok: true };
     } catch (err) {
       this.stopMicMonitor();
+      const name = err instanceof Error ? err.name : '';
+      const rawMessage = err instanceof Error ? err.message : 'Microphone permission denied.';
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        return {
+          ok: false,
+          error: 'Microphone permission denied. Confirm Microphone is enabled in OS App Permissions and tap retry.',
+        };
+      }
+      if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+        return {
+          ok: false,
+          error: 'No active microphone detected. Connect your earbuds or enable device mic.',
+        };
+      }
       return {
         ok: false,
-        error: err instanceof Error ? err.message : 'Microphone permission denied.',
+        error: rawMessage || 'Microphone permission denied.',
       };
     }
   }
@@ -81,6 +111,9 @@ export class LiveAudioMonitor {
     if (!AudioCtx) return false;
     try {
       const ctx = new AudioCtx();
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
       const now = ctx.currentTime;
       const freqs = [523.25, 659.25]; // C5 -> E5 soft chime
       freqs.forEach((freq, idx) => {

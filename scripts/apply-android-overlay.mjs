@@ -17,7 +17,11 @@ export function applyAndroidOverlay(projectRoot = process.cwd()) {
     );
   }
 
-  const kotlinTarget = join(androidMainDir, 'java/com/auritolk/app');
+  const javaTarget = join(androidMainDir, 'java/com/auritolk/app');
+  const altKotlinTarget = join(androidMainDir, 'kotlin/com/auritolk/app');
+  const kotlinTarget = existsSync(join(altKotlinTarget, 'MainActivity.kt'))
+    ? altKotlinTarget
+    : javaTarget;
   mkdirSync(kotlinTarget, { recursive: true });
   cpSync(join(templatesDir, 'kotlin'), kotlinTarget, { recursive: true, force: true });
 
@@ -38,6 +42,7 @@ export function applyAndroidOverlay(projectRoot = process.cwd()) {
 
     const permissions = [
       'android.permission.RECORD_AUDIO',
+      'android.permission.MODIFY_AUDIO_SETTINGS',
       'android.permission.FOREGROUND_SERVICE',
       'android.permission.FOREGROUND_SERVICE_MICROPHONE',
       'android.permission.POST_NOTIFICATIONS',
@@ -50,6 +55,13 @@ export function applyAndroidOverlay(projectRoot = process.cwd()) {
           `    <uses-permission android:name="${perm}" />\n\n    <application`,
         );
       }
+    }
+
+    if (!manifest.includes('android.hardware.microphone')) {
+      manifest = manifest.replace(
+        '<application',
+        '    <uses-feature android:name="android.hardware.microphone" android:required="false" />\n\n    <application',
+      );
     }
 
     if (!manifest.includes('AuriTolkWidgetProvider')) {

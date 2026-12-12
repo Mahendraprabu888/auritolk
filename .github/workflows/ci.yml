@@ -50,6 +50,9 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
+      - name: Create frontendDist placeholder for Tauri compile-time check
+        shell: bash
+        run: mkdir -p dist && touch dist/index.html
       - run: cargo test --manifest-path src-tauri/Cargo.toml
 
   rust-audit:
@@ -66,5 +69,5 @@ jobs:
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          cargo-lock: src-tauri/Cargo.lock
+          working-directory: src-tauri
         continue-on-error: true

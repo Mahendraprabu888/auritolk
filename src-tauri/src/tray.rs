@@ -2,26 +2,36 @@
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
+    Manager,
 };
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 
 pub fn toggle_floating_captions_window(app: &AppHandle, show: Option<bool>) -> Result<bool, String> {
-    let win = app
-        .get_webview_window("floating-captions")
-        .ok_or_else(|| "Floating captions window not found".to_string())?;
-    let currently_visible = win.is_visible().unwrap_or(false);
-    let next_visible = show.unwrap_or(!currently_visible);
+    #[cfg(desktop)]
+    {
+        let win = app
+            .get_webview_window("floating-captions")
+            .ok_or_else(|| "Floating captions window not found".to_string())?;
+        let currently_visible = win.is_visible().unwrap_or(false);
+        let next_visible = show.unwrap_or(!currently_visible);
 
-    if next_visible {
-        let _ = win.set_content_protected(true);
-        win.show().map_err(|e| e.to_string())?;
-    } else {
-        win.hide().map_err(|e| e.to_string())?;
+        if next_visible {
+            let _ = win.set_content_protected(true);
+            win.show().map_err(|e| e.to_string())?;
+        } else {
+            win.hide().map_err(|e| e.to_string())?;
+        }
+        Ok(next_visible)
     }
-    Ok(next_visible)
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, show);
+        Ok(false)
+    }
 }
 
 pub fn show_main_and_route(app: &AppHandle, quick_action: &str) {
+    #[cfg(desktop)]
     if let Some(main_win) = app.get_webview_window("main") {
         let _ = main_win.show();
         let _ = main_win.set_focus();

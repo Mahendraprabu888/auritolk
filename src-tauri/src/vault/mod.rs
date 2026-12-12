@@ -6,6 +6,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -230,11 +231,12 @@ impl NativeVault {
 
         let target = self.meetings_dir().join(format!("{clean_id}.vault"));
         let tmp = self.meetings_dir().join(format!(".{clean_id}.vault.tmp"));
-        fs::write(&tmp, &serialized)?;
+        {
+            let mut file = fs::File::create(&tmp)?;
+            file.write_all(&serialized)?;
+            file.sync_all()?;
+        }
         apply_strict_file_permissions(&tmp)?;
-        let file = fs::File::open(&tmp)?;
-        file.sync_all()?;
-        drop(file);
         fs::rename(&tmp, &target)?;
         Ok(())
     }

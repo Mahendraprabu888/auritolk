@@ -9,7 +9,7 @@ src-tauri/target/
 src-tauri/gen/android/app/build/
 
 # Local AI Models & Encrypted User Vaults (NEVER commit)
-models/
+/models/
 *.gguf
 *.onnx
 *.safetensors

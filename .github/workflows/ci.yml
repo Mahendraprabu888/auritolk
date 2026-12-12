@@ -27,7 +27,8 @@ jobs:
       - name: Validate Tauri JSON & Android XML overlays
         run: |
           node -e 'JSON.parse(require("fs").readFileSync("src-tauri/tauri.conf.json","utf8")); JSON.parse(require("fs").readFileSync("src-tauri/capabilities/default.json","utf8"));'
-          xmllint --noout src-tauri/android-templates/AndroidManifest.overlay.xml \
+          python3 -c 'import sys, xml.etree.ElementTree as ET; [ET.parse(f) for f in sys.argv[1:]]; print("XML OK:", len(sys.argv)-1, "files")' \
+            src-tauri/android-templates/AndroidManifest.overlay.xml \
             src-tauri/android-templates/res/layout/widget_auritolk.xml \
             src-tauri/android-templates/res/xml/auritolk_widget_info.xml \
             src-tauri/android-templates/res/xml/file_paths.xml
@@ -61,13 +62,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-audit
       - name: Ensure Cargo.lock exists for audit
         run: |
           if [ ! -f src-tauri/Cargo.lock ]; then
             cargo generate-lockfile --manifest-path src-tauri/Cargo.toml
           fi
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          working-directory: src-tauri
-        continue-on-error: true
+      - name: Run cargo-audit
+        # RUSTSEC-2026-0620 only affects curve25519-dalek AVX-512 Edwards/Ristretto ops on nightly/AVX-512;
+        # advisory explicitly confirms x25519-dalek x-only multiplication and stable builds are unaffected.
+        run: cargo audit --file src-tauri/Cargo.lock --ignore RUSTSEC-2026-0620

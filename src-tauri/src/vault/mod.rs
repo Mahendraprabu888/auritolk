@@ -75,10 +75,17 @@ pub fn sanitize_id(id: &str) -> Result<&str, VaultError> {
     Ok(id)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 fn apply_strict_dir_permissions(path: &Path) -> Result<(), std::io::Error> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(target_os = "android")]
+fn apply_strict_dir_permissions(path: &Path) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -86,10 +93,17 @@ fn apply_strict_dir_permissions(_path: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 fn apply_strict_file_permissions(path: &Path) -> Result<(), std::io::Error> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(target_os = "android")]
+fn apply_strict_file_permissions(path: &Path) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    Ok(())
 }
 
 #[cfg(not(unix))]

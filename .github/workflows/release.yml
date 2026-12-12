@@ -163,6 +163,7 @@ jobs:
           fi
           rm -f release-android/aligned.apk
           "$BUILD_TOOLS_DIR/apksigner" verify --verbose release-android/AuriTolk-release.apk
+          python3 -c 'import json, zipfile; z=zipfile.ZipFile("release-android/AuriTolk-release.apk"); cfg=json.loads(z.read("assets/tauri.conf.json")); wins=cfg["app"]["windows"]; assert len(wins)==1 and wins[0]["label"]=="main", f"Expected single main window on Android, got: {wins}"; print("Verified Android single-window config:", wins)'
           sha256sum release-android/AuriTolk-release.apk > release-android/AuriTolk-release.apk.sha256
       - name: Upload Signed APK & SHA-256 to GitHub Release
         env:

@@ -189,10 +189,15 @@ pub fn run() {
         .setup(|app| {
             let app_data = app
                 .path()
-                .app_data_dir()
+                .app_local_data_dir()
+                .or_else(|_| app.path().app_data_dir())
                 .map_err(|e| format!("Failed to resolve OS AppData vault path: {e}"))?;
+            #[cfg(mobile)]
+            let vault_root = app_data.join("auritolk_vault");
+            #[cfg(not(mobile))]
+            let vault_root = app_data;
             let vault = Arc::new(
-                NativeVault::new(app_data, cfg!(desktop))
+                NativeVault::new(vault_root, cfg!(desktop))
                     .map_err(|e| format!("Failed to initialize encrypted vault: {e}"))?,
             );
 

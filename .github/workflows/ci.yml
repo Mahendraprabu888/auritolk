@@ -26,7 +26,7 @@ jobs:
       - run: npm audit --audit-level=moderate
       - name: Validate Tauri JSON & Android XML overlays
         run: |
-          node -e 'JSON.parse(require("fs").readFileSync("src-tauri/tauri.conf.json","utf8")); JSON.parse(require("fs").readFileSync("src-tauri/capabilities/default.json","utf8")); JSON.parse(require("fs").readFileSync("src-tauri/capabilities/desktop.json","utf8"));'
+          node -e 'JSON.parse(require("fs").readFileSync("src-tauri/tauri.conf.json","utf8")); JSON.parse(require("fs").readFileSync("src-tauri/tauri.android.conf.json","utf8")); JSON.parse(require("fs").readFileSync("src-tauri/capabilities/default.json","utf8")); JSON.parse(require("fs").readFileSync("src-tauri/capabilities/desktop.json","utf8"));'
           python3 -c 'import sys, xml.etree.ElementTree as ET; [ET.parse(f) for f in sys.argv[1:]]; print("XML OK:", len(sys.argv)-1, "files")' \
             src-tauri/android-templates/AndroidManifest.overlay.xml \
             src-tauri/android-templates/res/layout/widget_auritolk.xml \

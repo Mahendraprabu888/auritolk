@@ -1,0 +1,164 @@
+name: AuriTolk $0 Multi-Platform Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  verify-gate:
+    name: Pre-Release Quality & Security Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run test
+      - run: npm run build
+      - run: npm audit --audit-level=high
+
+  release-desktop:
+    name: Build Desktop (${{ matrix.label }})
+    needs: verify-gate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Apple Silicon (.dmg)
+            os: macos-15
+            target: aarch64-apple-darwin
+          - label: macOS Intel (.dmg)
+            os: macos-15
+            target: x86_64-apple-darwin
+          - label: Windows (.msi & .exe)
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - run: npm ci
+      - name: Build & Sign AuriTolk Installers + latest.json
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ github.event.inputs.tag || github.ref_name }}
+          releaseName: 'AuriTolk ${{ github.event.inputs.tag || github.ref_name }}'
+          releaseBody: |
+            ## AuriTolk ${{ github.event.inputs.tag || github.ref_name }} ($0 · 100% Offline)
+            - **MacBook:** Download `aarch64.dmg` (Apple Silicon) or `x64.dmg` (Intel).
+            - **Windows:** Download `.msi` or `-setup.exe`.
+            - **Android:** Download `AuriTolk-release.apk` and verify against `AuriTolk-release.apk.sha256`.
+            - **iPhone ($0 Offline PWA):** Updates silently via Service Worker on next open.
+          releaseDraft: false
+          prerelease: false
+          args: --target ${{ matrix.target }}
+
+  release-android:
+    name: Build & Sign Android (.apk)
+    needs: [verify-gate, release-desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - run: npm ci
+      - name: Initialize Tauri Android & Apply Native Security/Widget Overlay
+        run: |
+          npx tauri android init --ci
+          node scripts/apply-android-overlay.mjs
+      - name: Build Android Release APK
+        run: npx tauri android build --apk
+      - name: Sign APK with Persistent Keystore & Generate SHA-256
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          APK_IN=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          mkdir -p release-android
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > keystore.jks
+            "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | tail -n 1)/apksigner" sign \
+              --ks keystore.jks \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
+              --key-pass "pass:$ANDROID_KEY_PASSWORD" \
+              --out release-android/AuriTolk-release.apk \
+              "$APK_IN"
+            rm -f keystore.jks
+          else
+            cp "$APK_IN" release-android/AuriTolk-release.apk
+          fi
+          sha256sum release-android/AuriTolk-release.apk > release-android/AuriTolk-release.apk.sha256
+      - name: Upload Signed APK & SHA-256 to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          gh release upload "$RELEASE_TAG" \
+            release-android/AuriTolk-release.apk \
+            release-android/AuriTolk-release.apk.sha256 \
+            --clobber
+
+  deploy-iphone-pwa:
+    name: Deploy iPhone Offline PWA ($0 GitHub Pages)
+    needs: verify-gate
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      - run: npm ci
+      - run: npm run build
+        env:
+          VITE_BASE_PATH: /auritolk/
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+      - id: deployment
+        uses: actions/deploy-pages@v4

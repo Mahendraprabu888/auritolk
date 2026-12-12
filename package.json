@@ -1,0 +1,40 @@
+{
+  "name": "auritolk",
+  "private": true,
+  "version": "0.1.0",
+  "description": "AuriTolk — 100% Offline Private Voice Interpreter, Meeting Translator & Summarizer",
+  "repository": "https://github.com/Mahendraprabu888/auritolk",
+  "homepage": "https://mahendraprabu888.github.io/auritolk/",
+  "type": "module",
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "lucide-react": "^1.91.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
+    "@testing-library/jest-dom": "^6.6.3",
+    "@testing-library/react": "^16.2.0",
+    "@types/node": "^22.20.8",
+    "@types/react": "^19.0.6",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^6.3.1",
+    "jsdom": "^29.1.1",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.2",
+    "vitest": "^4.1.12"
+  }
+}

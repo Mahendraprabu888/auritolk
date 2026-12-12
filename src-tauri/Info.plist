@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>AuriTolk captures your microphone strictly in RAM for 100% offline real-time transcription and voice translation.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>AuriTolk uses macOS System Audio Recording solely to capture remote meeting audio from your earbuds or earphones offline. Zero video is recorded.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>AuriTolk optionally pairs with your phone over encrypted local Wi-Fi when you enable the LAN QR Bridge.</string>
+</dict>
+</plist>

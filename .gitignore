@@ -1,0 +1,33 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+dist-ssr/
+src-tauri/target/
+src-tauri/gen/android/app/build/
+
+# Local AI Models & Encrypted User Vaults (NEVER commit)
+models/
+*.gguf
+*.onnx
+*.safetensors
+*.bin
+*.vault
+*.aimvault
+
+# Secrets & Signing Keys (NEVER commit)
+.env
+.env.*
+*.key
+*.pem
+*.keystore
+*.jks
+tauri.key*
+
+# OS & Editor artifacts
+.DS_Store
+Thumbs.db
+*.log
+coverage/

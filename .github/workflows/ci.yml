@@ -1,0 +1,64 @@
+name: AuriTolk CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web-and-security:
+    name: Typecheck, Vitest, PWA Build & npm audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run test
+      - run: npm run build
+      - run: npm audit --audit-level=moderate
+      - name: Validate Tauri JSON & Android XML overlays
+        run: |
+          node -e 'JSON.parse(require("fs").readFileSync("src-tauri/tauri.conf.json","utf8")); JSON.parse(require("fs").readFileSync("src-tauri/capabilities/default.json","utf8"));'
+          xmllint --noout src-tauri/android-templates/AndroidManifest.overlay.xml \
+            src-tauri/android-templates/res/layout/widget_auritolk.xml \
+            src-tauri/android-templates/res/xml/auritolk_widget_info.xml \
+            src-tauri/android-templates/res/xml/file_paths.xml
+
+  rust-native:
+    name: Rust Unit Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux Tauri system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev libsecret-1-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
+
+  rust-audit:
+    name: Rust Security Audit (cargo-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          cargo-lock: src-tauri/Cargo.lock
+        continue-on-error: true

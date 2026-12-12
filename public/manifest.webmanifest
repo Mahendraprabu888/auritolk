@@ -1,0 +1,52 @@
+{
+  "name": "AuriTolk — Private Offline Voice & Meeting Assistant",
+  "short_name": "AuriTolk",
+  "description": "100% offline real-time voice-to-voice translator, meeting transcriber, and private summarizer.",
+  "theme_color": "#0b1120",
+  "background_color": "#0b1120",
+  "display": "standalone",
+  "orientation": "any",
+  "start_url": "./",
+  "scope": "./",
+  "categories": ["productivity", "utilities"],
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "./maskable-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Start Live Meeting",
+      "short_name": "Meeting",
+      "description": "Start real-time meeting transcription and translation",
+      "url": "./?quick=meeting"
+    },
+    {
+      "name": "Voice Interpreter",
+      "short_name": "Interpret",
+      "description": "Start face-to-face voice-to-voice translation",
+      "url": "./?quick=interpreter"
+    },
+    {
+      "name": "Pair Laptop Bridge",
+      "short_name": "LAN Bridge",
+      "description": "Scan QR to connect over encrypted local Wi-Fi",
+      "url": "./?quick=bridge"
+    },
+    {
+      "name": "Latest Summary",
+      "short_name": "Latest",
+      "description": "Open your most recent saved summary",
+      "url": "./?quick=latest"
+    }
+  ]
+}

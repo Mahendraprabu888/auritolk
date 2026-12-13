@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   Headphones,
@@ -9,7 +9,8 @@ import {
   Shield,
   Volume2,
 } from 'lucide-react';
-import { LiveAudioMonitor } from '../../adapters/web-pwa/audioMonitor';
+import { LiveSpeechController } from '../../adapters/web-pwa/liveSpeech';
+import { translateOffline } from '../../adapters/web-pwa/translator';
 import type { AntiEchoGate } from '../../adapters/web-pwa/antiEchoTts';
 import type { TtsAdapter } from '../../adapters/types';
 import { AUTO_DETECT_LANGUAGE, SUPPORTED_LANGUAGES, getLanguageByCode } from '../../core/languages';
@@ -48,7 +49,7 @@ export function VoiceInterpreterView({
   onUpdateSettings,
   onSessionSaved,
 }: VoiceInterpreterViewProps) {
-  const monitorRef = useRef<LiveAudioMonitor | null>(null);
+  const speechRef = useRef<LiveSpeechController | null>(null);
   const [myLang, setMyLang] = useState(settings.defaultNativeLanguage);
   const [partnerLang, setPartnerLang] = useState('auto');
   // Always upright by default; opt-in 180° flip is for phones laid flat across a table
@@ -56,6 +57,8 @@ export function VoiceInterpreterView({
   const [outputRoute, setOutputRoute] = useState<'speaker' | 'earbuds'>('speaker');
   const [antiEchoMuted, setAntiEchoMuted] = useState(false);
   const [listeningSide, setListeningSide] = useState<'idle' | 'you' | 'partner'>('idle');
+  const [interimText, setInterimText] = useState('');
+  const [translatingSide, setTranslatingSide] = useState<'idle' | 'you' | 'partner'>('idle');
   const [micLevel, setMicLevel] = useState(0);
   const [micNotice, setMicNotice] = useState<string | null>(null);
   const [saveToast, setSaveToast] = useState<string | null>(null);
@@ -73,6 +76,21 @@ export function VoiceInterpreterView({
     },
   ]);
 
+  const myLangRef = useRef(myLang);
+  const partnerLangRef = useRef(partnerLang);
+  const lastDetectedPartnerLangRef = useRef<string | null>(null);
+  const settingsRef = useRef(settings);
+
+  useEffect(() => {
+    myLangRef.current = myLang;
+  }, [myLang]);
+  useEffect(() => {
+    partnerLangRef.current = partnerLang;
+  }, [partnerLang]);
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+
   useEffect(() => {
     setMyLang(settings.defaultNativeLanguage);
   }, [settings.defaultNativeLanguage]);
@@ -84,11 +102,81 @@ export function VoiceInterpreterView({
     });
   }, [antiEchoGate]);
 
-  const stopListening = () => {
-    monitorRef.current?.stopMicMonitor();
+  const stopListening = useCallback(() => {
+    speechRef.current?.stop();
     setListeningSide('idle');
+    setInterimText('');
     setMicLevel(0);
-  };
+  }, []);
+
+  const processSpokenTurn = useCallback(
+    async (side: 'you' | 'partner', spokenText: string, explicitTranslated?: string) => {
+      const clean = spokenText.trim();
+      if (!clean) return;
+
+      const userLang = myLangRef.current;
+      const guestSelection = partnerLangRef.current;
+      const srcLang = side === 'you' ? userLang : guestSelection;
+      let dstLang =
+        side === 'you'
+          ? guestSelection === 'auto'
+            ? (lastDetectedPartnerLangRef.current && lastDetectedPartnerLangRef.current !== userLang
+                ? lastDetectedPartnerLangRef.current
+                : userLang)
+            : guestSelection
+          : userLang;
+
+      setTranslatingSide(side);
+      try {
+        let detected = srcLang === 'auto' ? 'en' : srcLang;
+        let spokenOut = explicitTranslated?.trim() ?? '';
+
+        if (!spokenOut) {
+          const result = await translateOffline({
+            text: clean,
+            sourceLang: srcLang,
+            targetLang: dstLang,
+            fallbackSourceLang: side === 'you' ? userLang : 'en',
+          });
+          detected = result.detectedLang;
+          spokenOut = result.translatedText || clean;
+          dstLang = result.targetLang;
+
+          if (side === 'partner' && detected !== userLang) {
+            lastDetectedPartnerLangRef.current = detected;
+          }
+
+          if (result.notice) {
+            setMicNotice(result.notice);
+          } else if (side === 'you' && guestSelection === 'auto' && dstLang === userLang) {
+            setMicNotice(
+              'Tip: Pick Other Person\'s Language above (or tap Listen to Guest first) to auto-translate your reply into their language.',
+            );
+          }
+        }
+
+        const turn: InterpreterTurn = {
+          id: crypto.randomUUID(),
+          timestampMs: Date.now(),
+          side,
+          sourceLang: detected,
+          targetLang: dstLang,
+          original: clean,
+          translated: spokenOut,
+        };
+        setTurns((prev) => [...prev, turn]);
+
+        await ttsAdapter.speak({
+          text: spokenOut,
+          languageCode: dstLang,
+          rate: settingsRef.current.ttsSpeed,
+        });
+      } finally {
+        setTranslatingSide('idle');
+      }
+    },
+    [ttsAdapter],
+  );
 
   const toggleListening = async (side: 'you' | 'partner') => {
     if (listeningSide === side) {
@@ -96,19 +184,53 @@ export function VoiceInterpreterView({
       return;
     }
     setMicNotice(null);
+    setInterimText('');
     setListeningSide(side);
-    if (!monitorRef.current) {
-      monitorRef.current = new LiveAudioMonitor();
+
+    if (!speechRef.current) {
+      speechRef.current = new LiveSpeechController();
     }
-    const res = await monitorRef.current.startMicMonitor((level) => {
-      setMicLevel(antiEchoGate.isMicMuted() ? 0 : level);
-    });
+
+    const listenLang = side === 'you' ? myLangRef.current : partnerLangRef.current;
+    const res = await speechRef.current.start(
+      {
+        languageCode: listenLang,
+        continuous: false,
+        preferOffline: true,
+        antiEchoGate,
+      },
+      {
+        onPartial: (text) => setInterimText(text),
+        onFinal: (text) => {
+          setListeningSide('idle');
+          setInterimText('');
+          setMicLevel(0);
+          void processSpokenTurn(side, text);
+        },
+        onLevel: (level) => setMicLevel(antiEchoGate.isMicMuted() ? 0 : level),
+        onError: (message) => {
+          setListeningSide('idle');
+          setInterimText('');
+          setMicLevel(0);
+          setMicNotice(message);
+        },
+        onStateChange: (state) => {
+          if (state === 'idle') {
+            setListeningSide('idle');
+            setMicLevel(0);
+          }
+        },
+      },
+    );
+
     if (!res.ok) {
       setListeningSide('idle');
       setMicLevel(0);
       setMicNotice(
         `Microphone unavailable (${res.error ?? 'permission blocked'}). Use the offline translation test controls below to verify spoken output and Anti-Echo gating.`,
       );
+    } else if (res.error) {
+      setMicNotice(res.error);
     }
   };
 
@@ -121,7 +243,7 @@ export function VoiceInterpreterView({
 
   useEffect(() => {
     return () => {
-      monitorRef.current?.stopMicMonitor();
+      speechRef.current?.stop();
       ttsAdapter.stop();
     };
   }, [ttsAdapter]);
@@ -132,28 +254,10 @@ export function VoiceInterpreterView({
   const speakAndRecordTurn = async (side: 'you' | 'partner') => {
     const srcText = inputText.trim();
     if (!srcText) return;
-    const srcLang = side === 'you' ? myLang : partnerLang === 'auto' ? 'es' : partnerLang;
-    const dstLang = side === 'you' ? (partnerLang === 'auto' ? 'en' : partnerLang) : myLang;
-    const spokenOut = translatedInput.trim() || srcText;
-
-    const turn: InterpreterTurn = {
-      id: crypto.randomUUID(),
-      timestampMs: Date.now(),
-      side,
-      sourceLang: srcLang,
-      targetLang: dstLang,
-      original: srcText,
-      translated: spokenOut,
-    };
-    setTurns((prev) => [...prev, turn]);
+    const manualTranslation = translatedInput.trim();
     setInputText('');
     setTranslatedInput('');
-
-    await ttsAdapter.speak({
-      text: spokenOut,
-      languageCode: dstLang,
-      rate: settings.ttsSpeed,
-    });
+    await processSpokenTurn(side, srcText, manualTranslation || undefined);
   };
 
   const saveConversationToVault = async () => {
@@ -195,7 +299,7 @@ export function VoiceInterpreterView({
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <div className="card">
         <div className="card-header">
-          <div>
+          <div style={{ minWidth: 0 }}>
             <h1 className="card-title">
               <ArrowLeftRight size={18} /> Live Voice-to-Voice Interpreter (Public Interaction)
             </h1>
@@ -283,19 +387,21 @@ export function VoiceInterpreterView({
           </div>
         ) : (
           <div className="status-banner ok">
-            <Shield size={15} /> Anti-Echo Feedback Gate Armed · Offline Native OS Voices Ready (&lt;50 ms start)
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: '1 1 220px' }}>
+              <Shield size={15} style={{ flexShrink: 0 }} /> Anti-Echo Feedback Gate Armed · Offline Native OS Voices Ready
+            </span>
             {listeningSide !== 'idle' && (
-              <span style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
                 <span>Live Mic</span>
-                <span className="meter-track">
-                  <span className="meter-fill" style={{ width: `${Math.round(micLevel * 100)}%` }} />
-                </span>
+                <div className="meter-track" aria-label="Live microphone level">
+                  <div className="meter-fill" style={{ width: `${Math.round(micLevel * 100)}%` }} />
+                </div>
               </span>
             )}
           </div>
         )}
 
-        {micNotice && <p className="muted">{micNotice}</p>}
+        {micNotice && <div className="status-banner accent">{micNotice}</div>}
         {saveToast && <span className="pill pill-ok">{saveToast}</span>}
       </div>
 
@@ -308,19 +414,46 @@ export function VoiceInterpreterView({
             <span className="pill pill-accent">
               Other Person · {getLanguageByCode(partnerLang).name}
             </span>
-            <button
-              type="button"
-              className={`btn btn-sm ${listeningSide === 'partner' ? 'btn-danger' : 'btn-primary'}`}
-              onClick={() => void toggleListening('partner')}
-            >
-              <Mic size={14} /> {listeningSide === 'partner' ? 'Stop Listening' : 'Listen to Guest'}
-            </button>
+            <div className="pill-group">
+              {latestYou && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() =>
+                    void ttsAdapter.speak({
+                      text: latestYou.translated,
+                      languageCode: latestYou.targetLang,
+                      rate: settings.ttsSpeed,
+                    })
+                  }
+                >
+                  <Volume2 size={14} /> Replay
+                </button>
+              )}
+              <button
+                type="button"
+                className={`btn btn-sm ${listeningSide === 'partner' ? 'btn-danger' : 'btn-primary'}`}
+                onClick={() => void toggleListening('partner')}
+              >
+                <Mic size={14} /> {listeningSide === 'partner' ? 'Stop Listening' : 'Listen to Guest'}
+              </button>
+            </div>
           </div>
-          <p className="interpreter-text">
-            {latestYou ? latestYou.translated : 'Translated reply for the person across from you appears here.'}
+          <p className="interpreter-text" aria-live="polite">
+            {listeningSide === 'partner'
+              ? interimText
+                ? `Hearing: "${interimText}..."`
+                : 'Listening to Guest — speak now...'
+              : translatingSide === 'you'
+                ? 'Translating your reply on-device...'
+                : latestYou
+                  ? latestYou.translated
+                  : 'Translated reply for the person across from you appears here.'}
           </p>
           {latestPartner && (
-            <div className="muted">Heard ({latestPartner.sourceLang.toUpperCase()}): {latestPartner.original}</div>
+            <div className="muted">
+              Heard ({latestPartner.sourceLang.toUpperCase()}): {latestPartner.original}
+            </div>
           )}
         </section>
 
@@ -338,7 +471,7 @@ export function VoiceInterpreterView({
                   onClick={() =>
                     void ttsAdapter.speak({
                       text: latestPartner.translated,
-                      languageCode: myLang,
+                      languageCode: latestPartner.targetLang || myLang,
                       rate: settings.ttsSpeed,
                     })
                   }
@@ -355,11 +488,23 @@ export function VoiceInterpreterView({
               </button>
             </div>
           </div>
-          <p className="interpreter-text">
-            {latestPartner
-              ? latestPartner.translated
-              : 'Incoming auto-detected translation plays aloud and appears here.'}
+          <p className="interpreter-text" aria-live="polite">
+            {listeningSide === 'you'
+              ? interimText
+                ? `Speaking: "${interimText}..."`
+                : 'Listening to You — speak now...'
+              : translatingSide === 'partner'
+                ? 'Translating guest speech on-device...'
+                : latestPartner
+                  ? latestPartner.translated
+                  : 'Incoming auto-detected translation plays aloud and appears here.'}
           </p>
+          {latestYou && (
+            <div className="muted">
+              You said ({latestYou.sourceLang.toUpperCase()} -&gt; {latestYou.targetLang.toUpperCase()}):{' '}
+              {latestYou.original}
+            </div>
+          )}
           <div className="muted">
             Offline phrase latency budget: ~1.0–2.5 s (laptop) · ~1.5–3.5 s (mobile).
           </div>
@@ -381,7 +526,7 @@ export function VoiceInterpreterView({
             type="text"
             className="input"
             style={{ flex: '1 1 220px' }}
-            placeholder="Translated phrase to speak aloud..."
+            placeholder="Translated phrase (auto-translated if blank)..."
             value={translatedInput}
             onChange={(e) => setTranslatedInput(e.target.value)}
           />

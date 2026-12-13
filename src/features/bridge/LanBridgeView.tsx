@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Check, Lock, QrCode, RefreshCw, ShieldAlert, Smartphone, Wifi, X } from 'lucide-react';
 import {
+  approveNativeLanBridgePeer,
+  isTauriRuntime,
+  startNativeLanBridge,
+  stopNativeLanBridge,
+} from '../../adapters/desktop-tauri/bridge';
+import {
   createEphemeralBridgeSession,
   isBridgeTokenValid,
 } from '../../adapters/web-pwa/bridgeCrypto';
@@ -52,7 +58,7 @@ function EphemeralQrSvg({ payload }: { payload: string }) {
       viewBox={`0 0 ${cells.size} ${cells.size}`}
       role="img"
       aria-label="Ephemeral encrypted LAN pairing QR code"
-      style={{ background: '#ffffff', padding: 10, borderRadius: 12 }}
+      style={{ background: '#ffffff', padding: 10, borderRadius: 12, flexShrink: 0 }}
     >
       {cells.grid.map((filled, idx) => {
         if (!filled) return null;
@@ -70,6 +76,8 @@ export function LanBridgeView({ autoFocusScannerTrigger }: LanBridgeViewProps) {
   const [session, setSession] = useState<BridgePairingSession | null>(null);
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [manualEndpoint, setManualEndpoint] = useState('ws://192.168.1.24:8765/bridge');
+  const [hostStatus, setHostStatus] = useState<string | null>(null);
+  const [hostError, setHostError] = useState<string | null>(null);
   const [scannedQrInput, setScannedQrInput] = useState('');
   const [clientStatus, setClientStatus] = useState<string | null>(null);
   const [clientError, setClientError] = useState<string | null>(null);
@@ -92,15 +100,65 @@ export function LanBridgeView({ autoFocusScannerTrigger }: LanBridgeViewProps) {
     return () => clearInterval(timer);
   }, [session]);
 
-  const startHostBridge = async () => {
-    const next = await createEphemeralBridgeSession(mode, manualEndpoint, 60_000);
-    setSession(next);
-    setSecondsLeft(60);
+  const startHostBridge = async (targetMode: 'companion-viewer' | 'mic-offload' = mode) => {
+    setHostError(null);
+    setHostStatus(null);
+    try {
+      if (isTauriRuntime()) {
+        const nativeInfo = await startNativeLanBridge(targetMode);
+        if (nativeInfo) {
+          const qrPayload = JSON.stringify({
+            app: 'auritolk',
+            v: 1,
+            mode: nativeInfo.mode,
+            endpoint: nativeInfo.lanEndpoint,
+            token: nativeInfo.token,
+            pub: nativeInfo.hostPublicKeyB64,
+            exp: nativeInfo.expiresAtMs,
+            cipher: nativeInfo.e2eCipher,
+          });
+          setManualEndpoint(nativeInfo.lanEndpoint);
+          setSession({
+            active: nativeInfo.active,
+            mode: nativeInfo.mode,
+            lanEndpoint: nativeInfo.lanEndpoint,
+            token: nativeInfo.token,
+            ephemeralPublicKeyFingerprint: nativeInfo.hostPublicKeyB64.slice(0, 16),
+            sasCode: nativeInfo.sasCode,
+            expiresAtMs: nativeInfo.expiresAtMs,
+            qrPayload,
+            pendingDeviceName: nativeInfo.pendingDeviceName,
+            connectedDeviceName: nativeInfo.connectedDeviceName,
+            e2eCipher: 'X25519+AES-256-GCM',
+          });
+          setSecondsLeft(Math.max(1, Math.ceil((nativeInfo.expiresAtMs - Date.now()) / 1000)));
+          setHostStatus(`Native encrypted LAN WebSocket listening at ${nativeInfo.lanEndpoint}`);
+          return;
+        }
+      }
+    } catch (err) {
+      // Fallback cleanly to local WebCrypto session if OS blocks socket bind
+      setHostError(
+        `Native socket notice (${err instanceof Error ? err.message : 'bind fallback'}): using ephemeral WebCrypto pairing preview.`,
+      );
+    }
+
+    try {
+      const next = await createEphemeralBridgeSession(targetMode, manualEndpoint, 60_000);
+      setSession(next);
+      setSecondsLeft(60);
+      setHostStatus('Ephemeral 60-second X25519 + AES-256-GCM pairing QR generated.');
+    } catch (err) {
+      setHostError(err instanceof Error ? err.message : 'Unable to initialize encrypted bridge.');
+    }
   };
 
   const stopHostBridge = () => {
+    void stopNativeLanBridge().catch(() => undefined);
     setSession(null);
     setSecondsLeft(0);
+    setHostStatus('Bridge disabled — sockets closed and ephemeral keys zeroed.');
+    setHostError(null);
   };
 
   const simulateIncomingPairRequest = () => {
@@ -111,8 +169,15 @@ export function LanBridgeView({ autoFocusScannerTrigger }: LanBridgeViewProps) {
     });
   };
 
-  const approvePendingDevice = () => {
+  const approvePendingDevice = async () => {
     if (!session?.pendingDeviceName) return;
+    if (isTauriRuntime()) {
+      try {
+        await approveNativeLanBridgePeer(true);
+      } catch {
+        // Simulated local pair request has no native peer pending — keep UI state responsive
+      }
+    }
     setSession({
       ...session,
       connectedDeviceName: session.pendingDeviceName,
@@ -120,8 +185,15 @@ export function LanBridgeView({ autoFocusScannerTrigger }: LanBridgeViewProps) {
     });
   };
 
-  const denyPendingDevice = () => {
+  const denyPendingDevice = async () => {
     if (!session) return;
+    if (isTauriRuntime()) {
+      try {
+        await approveNativeLanBridgePeer(false);
+      } catch {
+        // Ignore when dismissing simulated local request
+      }
+    }
     setSession({ ...session, pendingDeviceName: null });
   };
 
@@ -129,7 +201,7 @@ export function LanBridgeView({ autoFocusScannerTrigger }: LanBridgeViewProps) {
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <div className="card">
         <div className="card-header">
-          <div>
+          <div style={{ minWidth: 0 }}>
             <h1 className="card-title">
               <Wifi size={18} /> Encrypted Local Wi-Fi Bridge (Zero Internet)
             </h1>
@@ -170,23 +242,16 @@ export function LanBridgeView({ autoFocusScannerTrigger }: LanBridgeViewProps) {
                   const nextMode = e.target.value as 'companion-viewer' | 'mic-offload';
                   setMode(nextMode);
                   if (session?.active) {
-                    void createEphemeralBridgeSession(nextMode, manualEndpoint, 60_000).then((rotated) => {
-                      setSession(rotated);
-                      setSecondsLeft(60);
-                    });
+                    void startHostBridge(nextMode);
                   }
                 }}
               >
-                <option value="companion-viewer">
-                  Companion Viewer (Laptop captures earbuds &amp; streams captions to phone)
-                </option>
-                <option value="mic-offload">
-                  Mobile Mic Offload (Phone streams room mic audio to laptop AI)
-                </option>
+                <option value="companion-viewer">Companion Viewer (Stream captions to phone)</option>
+                <option value="mic-offload">Mobile Mic Offload (Phone mic to laptop AI)</option>
               </select>
             </label>
             <label className="field">
-              Local LAN WebSocket Address (Bound by Phase 3 Rust server)
+              Local LAN WebSocket Address
               <input
                 type="text"
                 className="input"
@@ -197,12 +262,20 @@ export function LanBridgeView({ autoFocusScannerTrigger }: LanBridgeViewProps) {
 
             <div className="control-row">
               {!session?.active ? (
-                <button type="button" className="btn btn-primary" onClick={() => void startHostBridge()}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => void startHostBridge()}
+                >
                   <Lock size={15} /> Enable Encrypted Bridge
                 </button>
               ) : (
                 <>
-                  <button type="button" className="btn" onClick={() => void startHostBridge()}>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void startHostBridge()}
+                  >
                     <RefreshCw size={14} /> Rotate 60s Token
                   </button>
                   <button type="button" className="btn btn-danger" onClick={stopHostBridge}>
@@ -211,20 +284,22 @@ export function LanBridgeView({ autoFocusScannerTrigger }: LanBridgeViewProps) {
                 </>
               )}
             </div>
+            {hostStatus && <div className="status-banner ok">{hostStatus}</div>}
+            {hostError && <div className="status-banner warn">{hostError}</div>}
           </div>
 
           <div className="card">
             <h2 className="card-title">Ephemeral QR Pairing &amp; Manual Approval</h2>
             {!session ? (
               <p className="muted">
-                Bridge is <strong>OFF</strong> (zero open network ports). Click{' '}
+                Bridge is <strong>OFF</strong> (zero open network ports). Tap{' '}
                 <strong>Enable Encrypted Bridge</strong> to generate a 60-second ephemeral QR pairing code.
               </p>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                 <div className="control-row">
                   <EphemeralQrSvg payload={session.qrPayload} />
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
                     <span className="pill pill-accent">
                       <Lock size={13} /> {session.e2eCipher}
                     </span>
@@ -266,10 +341,18 @@ export function LanBridgeView({ autoFocusScannerTrigger }: LanBridgeViewProps) {
                       <strong>{session.pendingDeviceName}</strong> wants to connect over encrypted LAN.
                     </p>
                     <div className="control-row">
-                      <button type="button" className="btn btn-sm btn-primary" onClick={approvePendingDevice}>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        onClick={() => void approvePendingDevice()}
+                      >
                         <Check size={14} /> Approve Device
                       </button>
-                      <button type="button" className="btn btn-sm btn-danger" onClick={denyPendingDevice}>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        onClick={() => void denyPendingDevice()}
+                      >
                         <X size={14} /> Deny
                       </button>
                     </div>
@@ -283,13 +366,13 @@ export function LanBridgeView({ autoFocusScannerTrigger }: LanBridgeViewProps) {
         <div className="card">
           <h2 className="card-title">Connect Phone to Laptop Host (Zero Internet)</h2>
           <p className="muted">
-            Ensure your phone and laptop are on the same Wi-Fi or personal hotspot, then scan the laptop&apos;s QR code or enter its LAN address below.
+            Ensure your phone and laptop are on the same Wi-Fi or personal hotspot, then paste the laptop&apos;s QR payload or enter its LAN address below.
           </p>
           <div className="control-row">
             <input
               type="text"
               className="input"
-              style={{ flex: '1 1 260px' }}
+              style={{ flex: '1 1 220px' }}
               value={manualEndpoint}
               onChange={(e) => setManualEndpoint(e.target.value)}
               placeholder="ws://192.168.x.x:8765/bridge"
@@ -320,7 +403,7 @@ export function LanBridgeView({ autoFocusScannerTrigger }: LanBridgeViewProps) {
               <input
                 type="text"
                 className="input"
-                style={{ flex: '1 1 260px' }}
+                style={{ flex: '1 1 220px' }}
                 value={scannedQrInput}
                 onChange={(e) => setScannedQrInput(e.target.value)}
                 placeholder='{"app":"auritolk","v":1,"cipher":"X25519+AES-256-GCM",...}'

@@ -1,6 +1,6 @@
 [package]
 name = "auritolk"
-version = "0.1.1"
+version = "0.2.0"
 description = "AuriTolk — 100% Offline Private Voice Interpreter, Meeting Translator & Summarizer"
 authors = ["AuriTolk Contributors"]
 edition = "2021"

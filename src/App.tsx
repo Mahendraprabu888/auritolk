@@ -49,7 +49,7 @@ import { VoiceInterpreterView } from './features/interpreter/VoiceInterpreterVie
 import { MeetingStudioView } from './features/meeting/MeetingStudioView';
 import { ModelsPrivacyView } from './features/models/ModelsPrivacyView';
 
-const APP_VERSION = '0.1.1';
+const APP_VERSION = '0.2.0';
 
 const NAV_ITEMS: Array<{ id: AppTab; label: string; shortLabel: string; icon: typeof Radio }> = [
   { id: 'meeting', label: 'Live Meeting', shortLabel: 'Meeting', icon: Radio },
@@ -344,7 +344,9 @@ export function App() {
                   <Lock size={13} /> Lock
                 </button>
               )}
-              <span className="pill">{meetings.length} Encrypted Sessions</span>
+              <span className="pill">
+                {meetings.length === 1 ? '1 Encrypted Session' : `${meetings.length} Encrypted Sessions`}
+              </span>
             </div>
           </header>
 
@@ -407,6 +409,7 @@ export function App() {
               onWipeEverything={handleWipeEverything}
               onCheckUpdates={() => updater.checkForUpdates(APP_VERSION)}
               onLockNow={() => setLocked(true)}
+              onRefreshStorage={refreshVaultState}
             />
           )}
 

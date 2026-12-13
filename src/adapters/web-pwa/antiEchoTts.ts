@@ -69,6 +69,19 @@ export class AntiEchoGate {
 }
 
 export interface AndroidNativeBridge {
+  startSpeechRecognition?: (langBcp47: string, continuous: boolean, preferOffline: boolean) => boolean;
+  stopSpeechRecognition?: () => void;
+  translateText?: (
+    reqId: string,
+    text: string,
+    sourceLang: string,
+    targetLang: string,
+    fallbackSourceLang: string,
+  ) => boolean;
+  listDownloadedLanguagePacks?: () => string;
+  downloadLanguagePack?: (langCode: string) => boolean;
+  deleteLanguagePack?: (langCode: string) => boolean;
+  wipeLanguagePacks?: () => boolean;
   speak?: (text: string, bcp47: string, rate: number) => boolean;
   stopTts?: () => void;
   setAntiCapture?: (enabled: boolean) => void;
@@ -108,13 +121,21 @@ export class OfflineWebSpeechTtsAdapter implements TtsAdapter {
       options.onStart?.();
       const spoken = androidBridge.speak(options.text, lang.bcp47, rate);
       if (spoken) {
-        const estimatedMs = Math.min(8000, Math.max(700, Math.round((options.text.length * 65) / rate)));
+        const fallbackMs = Math.min(10000, Math.max(1200, Math.round((options.text.length * 75) / rate)));
         return new Promise((resolve) => {
-          setTimeout(() => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            window.removeEventListener('auritolk-tts-done', onTtsDone);
+            clearTimeout(timer);
             this.antiEchoGate.releaseAfterTail();
             options.onEnd?.();
             resolve();
-          }, estimatedMs);
+          };
+          const onTtsDone = () => finish();
+          window.addEventListener('auritolk-tts-done', onTtsDone, { once: true });
+          const timer = setTimeout(finish, fallbackMs);
         });
       }
       this.antiEchoGate.releaseAfterTail();

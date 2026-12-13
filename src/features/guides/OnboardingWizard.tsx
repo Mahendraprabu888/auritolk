@@ -180,7 +180,7 @@ export function OnboardingWizard({
               </select>
             </label>
           </div>
-          <label className="control-row" style={{ cursor: 'pointer' }}>
+          <label className="checkbox-row">
             <input
               type="checkbox"
               checked={settings.antiCaptureShield}
@@ -190,7 +190,7 @@ export function OnboardingWizard({
               <strong>Anti-Capture Privacy Shield</strong> — hides AuriTolk from screen-recorders &amp; snooping apps
             </span>
           </label>
-          <label className="control-row" style={{ cursor: 'pointer' }}>
+          <label className="checkbox-row">
             <input
               type="checkbox"
               checked={settings.neutralTitles}

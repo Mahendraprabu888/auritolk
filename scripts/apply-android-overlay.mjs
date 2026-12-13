@@ -1,15 +1,17 @@
 #!/usr/bin/env node
 /**
- * Idempotently overlays AuriTolk's custom Android Kotlin security helpers,
- * Foreground Audio Service, Home Screen Widget, and APK Self-Updater onto
+ * Idempotently overlays AuriTolk's custom Android Kotlin security/STT/ML Kit bridge,
+ * Foreground Audio Service, Home Screen Widget, custom AuriTolk app icons,
+ * Android 11+ Speech/TTS <queries>, and ML Kit Gradle dependencies onto
  * Tauri v2's generated Android project (`src-tauri/gen/android/`).
  */
-import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 export function applyAndroidOverlay(projectRoot = process.cwd()) {
   const templatesDir = resolve(projectRoot, 'src-tauri/android-templates');
-  const androidMainDir = resolve(projectRoot, 'src-tauri/gen/android/app/src/main');
+  const androidAppDir = resolve(projectRoot, 'src-tauri/gen/android/app');
+  const androidMainDir = join(androidAppDir, 'src/main');
 
   if (!existsSync(androidMainDir)) {
     throw new Error(
@@ -28,6 +30,55 @@ export function applyAndroidOverlay(projectRoot = process.cwd()) {
   const resTarget = join(androidMainDir, 'res');
   mkdirSync(resTarget, { recursive: true });
   cpSync(join(templatesDir, 'res'), resTarget, { recursive: true, force: true });
+
+  // Overlay custom AuriTolk launcher icons (replacing Tauri's default swirl icon)
+  const androidIconsDir = resolve(projectRoot, 'src-tauri/icons/android');
+  let iconsOverlaid = false;
+  if (existsSync(androidIconsDir)) {
+    cpSync(androidIconsDir, resTarget, { recursive: true, force: true });
+    // Ensure round adaptive launchers also point to AuriTolk's custom adaptive icon
+    const adaptiveLauncher = join(resTarget, 'mipmap-anydpi-v26/ic_launcher.xml');
+    const adaptiveRound = join(resTarget, 'mipmap-anydpi-v26/ic_launcher_round.xml');
+    if (existsSync(adaptiveLauncher)) {
+      copyFileSync(adaptiveLauncher, adaptiveRound);
+    }
+    // Avoid duplicate ic_launcher_background color resource if Tauri already placed one in values/colors.xml
+    const colorsXmlPath = join(resTarget, 'values/colors.xml');
+    if (existsSync(colorsXmlPath)) {
+      const colorsXml = readFileSync(colorsXmlPath, 'utf8');
+      if (colorsXml.includes('name="ic_launcher_background"')) {
+        const cleaned = colorsXml.replace(
+          /^\s*<color name="ic_launcher_background">[^<]*<\/color>\s*\r?\n?/gm,
+          '',
+        );
+        writeFileSync(colorsXmlPath, cleaned, 'utf8');
+      }
+    }
+    iconsOverlaid = true;
+  }
+
+  // Inject standalone on-device Google ML Kit dependencies (zero Firebase required)
+  const gradlePath = join(androidAppDir, 'build.gradle.kts');
+  let gradleUpdated = false;
+  if (existsSync(gradlePath)) {
+    let gradle = readFileSync(gradlePath, 'utf8');
+    const mlKitDeps = [
+      'implementation("com.google.mlkit:language-id:17.0.6")',
+      'implementation("com.google.mlkit:translate:17.0.3")',
+    ];
+    for (const dep of mlKitDeps) {
+      if (!gradle.includes(dep)) {
+        gradle = gradle.replace(
+          /dependencies\s*\{/,
+          `dependencies {\n    ${dep}`,
+        );
+        gradleUpdated = true;
+      }
+    }
+    if (gradleUpdated) {
+      writeFileSync(gradlePath, gradle, 'utf8');
+    }
+  }
 
   const manifestPath = join(androidMainDir, 'AndroidManifest.xml');
   if (existsSync(manifestPath)) {
@@ -62,6 +113,21 @@ export function applyAndroidOverlay(projectRoot = process.cwd()) {
         '<application',
         '    <uses-feature android:name="android.hardware.microphone" android:required="false" />\n\n    <application',
       );
+    }
+
+    // Android 11+ package visibility for SpeechRecognizer & offline TextToSpeech
+    if (!manifest.includes('android.speech.RecognitionService')) {
+      const queriesBlock = `    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
+
+    <application`;
+      manifest = manifest.replace('<application', queriesBlock);
     }
 
     if (!manifest.includes('AuriTolkWidgetProvider')) {
@@ -101,7 +167,13 @@ export function applyAndroidOverlay(projectRoot = process.cwd()) {
     writeFileSync(manifestPath, manifest, 'utf8');
   }
 
-  return { kotlinTarget, resTarget, manifestUpdated: existsSync(manifestPath) };
+  return {
+    kotlinTarget,
+    resTarget,
+    iconsOverlaid,
+    gradleUpdated,
+    manifestUpdated: existsSync(manifestPath),
+  };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

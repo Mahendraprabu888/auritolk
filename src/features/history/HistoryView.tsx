@@ -166,7 +166,7 @@ export function HistoryView({
                     <span>{new Date(session.createdAtMs).toLocaleString()}</span>
                   </div>
                   <div className="muted">
-                    {session.segments.length} turns · Target:{' '}
+                    {session.segments.length === 1 ? '1 turn' : `${session.segments.length} turns`} · Target:{' '}
                     {getLanguageByCode(session.targetLanguage).name} · AES-256-GCM
                   </div>
                 </button>
@@ -185,7 +185,9 @@ export function HistoryView({
                   <h2 className="card-title">{activeSession.title}</h2>
                   <p className="muted">
                     {new Date(activeSession.createdAtMs).toLocaleString()} ·{' '}
-                    {activeSession.segments.length} turns
+                    {activeSession.segments.length === 1
+                      ? '1 turn'
+                      : `${activeSession.segments.length} turns`}
                   </p>
                 </div>
                 {confirmDeleteId === activeSession.id ? (

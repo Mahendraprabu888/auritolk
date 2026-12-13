@@ -46,13 +46,13 @@ describe('AuriTolk End-to-End Design & Feature QA', () => {
     fireEvent.click(screen.getByRole('button', { name: /Stop & Save Vault/i }));
     await waitFor(() => {
       expect(screen.getByText(/Live Bilingual Captions \(0\)/i)).toBeInTheDocument();
-      expect(screen.getByText(/1 Encrypted Sessions/i)).toBeInTheDocument();
+      expect(screen.getByText(/1 Encrypted Session\b/i)).toBeInTheDocument();
     });
 
     // Verify two-step Clean Delete safety confirmation in History
     fireEvent.click(screen.getAllByRole('button', { name: /History & Share/i })[0]!);
     fireEvent.click(await screen.findByRole('button', { name: /Clean Delete Session/i }));
-    expect(screen.getByText(/1 Encrypted Sessions/i)).toBeInTheDocument();
+    expect(screen.getByText(/1 Encrypted Session\b/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /Confirm Permanent Delete/i }));
     await waitFor(() => {

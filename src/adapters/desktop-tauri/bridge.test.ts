@@ -12,6 +12,9 @@ vi.mock('@tauri-apps/api/event', () => ({
 import {
   DesktopTauriTtsAdapter,
   DesktopTauriVault,
+  approveNativeLanBridgePeer,
+  startNativeLanBridge,
+  stopNativeLanBridge,
   syncNativePrivacyShield,
   toggleNativeFloatingWindow,
 } from './bridge';
@@ -96,5 +99,31 @@ describe('DesktopTauri IPC Bridge Adapter', () => {
       rate: 1.1,
     });
     expect(states).toEqual([true, false]);
+  });
+
+  it('routes LAN QR Bridge start, peer approval, and stop commands to Rust IPC', async () => {
+    invokeMock.mockResolvedValueOnce({
+      active: true,
+      mode: 'companion-viewer',
+      lanEndpoint: 'ws://127.0.0.1:45123/bridge',
+      token: 'abc123',
+      hostPublicKeyB64: 'cHVi',
+      sasCode: '123456',
+      expiresAtMs: Date.now() + 60_000,
+      pendingDeviceName: null,
+      connectedDeviceName: null,
+      e2eCipher: 'X25519+AES-256-GCM',
+    });
+    const host = await startNativeLanBridge('companion-viewer');
+    expect(host?.lanEndpoint).toBe('ws://127.0.0.1:45123/bridge');
+    expect(invokeMock).toHaveBeenCalledWith('bridge_start_host', { mode: 'companion-viewer' });
+
+    invokeMock.mockResolvedValueOnce({ active: true });
+    await approveNativeLanBridgePeer(true);
+    expect(invokeMock).toHaveBeenCalledWith('bridge_approve_peer', { approve: true });
+
+    invokeMock.mockResolvedValueOnce(undefined);
+    await stopNativeLanBridge();
+    expect(invokeMock).toHaveBeenCalledWith('bridge_stop_host');
   });
 });

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
   Copy,
@@ -15,7 +15,8 @@ import {
   Square,
   Volume2,
 } from 'lucide-react';
-import { LiveAudioMonitor } from '../../adapters/web-pwa/audioMonitor';
+import { LiveSpeechController, type SpeechEngineKind } from '../../adapters/web-pwa/liveSpeech';
+import { translateOffline } from '../../adapters/web-pwa/translator';
 import { WakeLockManager } from '../../adapters/web-pwa/wakeLock';
 import type { AntiEchoGate } from '../../adapters/web-pwa/antiEchoTts';
 import type { TtsAdapter } from '../../adapters/types';
@@ -102,7 +103,7 @@ export function MeetingStudioView({
   onSessionSaved,
   onRecordingStateChange,
 }: MeetingStudioViewProps) {
-  const monitorRef = useRef<LiveAudioMonitor | null>(null);
+  const speechRef = useRef<LiveSpeechController | null>(null);
   const wakeLockRef = useRef<WakeLockManager>(new WakeLockManager());
   const [title, setTitle] = useState('Live Multilingual Meeting');
   const [audioMode, setAudioMode] = useState<AudioMode>(
@@ -120,6 +121,8 @@ export function MeetingStudioView({
   const [startedAtMs, setStartedAtMs] = useState<number | null>(null);
   const [micLevel, setMicLevel] = useState(0);
   const [systemLevel, setSystemLevel] = useState(0);
+  const [interimText, setInterimText] = useState('');
+  const [speechEngine, setSpeechEngine] = useState<SpeechEngineKind | null>(null);
   const [micNotice, setMicNotice] = useState<string | null>(null);
   const [antiEchoMuted, setAntiEchoMuted] = useState(false);
 
@@ -130,6 +133,29 @@ export function MeetingStudioView({
   const [draftTranslated, setDraftTranslated] = useState('');
   const [sampleCursor, setSampleCursor] = useState(0);
   const [saveToast, setSaveToast] = useState<string | null>(null);
+
+  // Refs keep live STT callbacks synchronized with latest user-selected dropdowns & settings
+  const sourceLangRef = useRef(sourceLang);
+  const targetLangRef = useRef(targetLang);
+  const elapsedMsRef = useRef(elapsedMs);
+  const earbudDubbingRef = useRef(earbudDubbing);
+  const settingsRef = useRef(settings);
+
+  useEffect(() => {
+    sourceLangRef.current = sourceLang;
+  }, [sourceLang]);
+  useEffect(() => {
+    targetLangRef.current = targetLang;
+  }, [targetLang]);
+  useEffect(() => {
+    elapsedMsRef.current = elapsedMs;
+  }, [elapsedMs]);
+  useEffect(() => {
+    earbudDubbingRef.current = earbudDubbing;
+  }, [earbudDubbing]);
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
 
   const summary = useMemo(
     () => buildOfflineSummary(segments, summaryStyle, targetLang),
@@ -172,35 +198,132 @@ export function MeetingStudioView({
 
   useEffect(() => {
     return () => {
-      monitorRef.current?.stopMicMonitor();
+      speechRef.current?.stop();
       void wakeLockRef.current.release();
       ttsAdapter.stop();
     };
   }, [ttsAdapter]);
 
+  const appendSegment = useCallback(
+    (input: {
+      speaker: SpeakerChannel;
+      detectedLanguage: string;
+      originalText: string;
+      translatedText: string;
+      targetLanguage?: string;
+    }) => {
+      const dstLang = input.targetLanguage ?? targetLangRef.current;
+      const seg: TranscriptSegment = {
+        id: crypto.randomUUID(),
+        timestampMs: Date.now(),
+        offsetMs: elapsedMsRef.current,
+        speaker: input.speaker,
+        detectedLanguage: input.detectedLanguage,
+        originalText: input.originalText,
+        translatedText: input.translatedText || input.originalText,
+        targetLanguage: dstLang,
+        pinned: false,
+      };
+      setSegments((prev) => [...prev, seg]);
+      onLatestCaptionChange(seg);
+
+      if (earbudDubbingRef.current && seg.translatedText) {
+        void ttsAdapter.speak({
+          text: seg.translatedText,
+          languageCode: dstLang,
+          rate: settingsRef.current.ttsSpeed,
+        });
+      }
+    },
+    [onLatestCaptionChange, ttsAdapter],
+  );
+
+  const handleLiveSpokenUtterance = useCallback(
+    async (spokenText: string) => {
+      const clean = spokenText.trim();
+      if (!clean) return;
+      const result = await translateOffline({
+        text: clean,
+        sourceLang: sourceLangRef.current,
+        targetLang: targetLangRef.current,
+        fallbackSourceLang: settingsRef.current.defaultNativeLanguage,
+      });
+      if (result.notice) {
+        setMicNotice(result.notice);
+      }
+      appendSegment({
+        speaker: 'you',
+        detectedLanguage: result.detectedLang,
+        originalText: clean,
+        translatedText: result.translatedText,
+        targetLanguage: result.targetLang,
+      });
+    },
+    [appendSegment],
+  );
+
+  const startLiveSpeechCapture = useCallback(
+    async (langCode: string) => {
+      if (!speechRef.current) {
+        speechRef.current = new LiveSpeechController();
+      }
+      const res = await speechRef.current.start(
+        {
+          languageCode: langCode,
+          continuous: true,
+          preferOffline: true,
+          antiEchoGate,
+        },
+        {
+          onPartial: (text) => setInterimText(text),
+          onFinal: (text) => {
+            setInterimText('');
+            void handleLiveSpokenUtterance(text);
+          },
+          onLevel: (level) => setMicLevel(antiEchoGate.isMicMuted() ? 0 : level),
+          onError: (message, code) => {
+            if (code === 'permission-denied') {
+              setStatus('paused');
+              setMicLevel(0);
+              setInterimText('');
+            }
+            setMicNotice(message);
+          },
+          onStateChange: (state) => {
+            if (state === 'idle') {
+              setMicLevel(0);
+              setInterimText('');
+            }
+          },
+        },
+      );
+      setSpeechEngine(res.engine);
+      if (!res.ok) {
+        setMicNotice(
+          `Microphone unavailable (${res.error ?? 'permission blocked'}). You can still test bilingual captions, summaries, and offline TTS below.`,
+        );
+      } else if (res.error) {
+        setMicNotice(res.error);
+      }
+    },
+    [antiEchoGate, handleLiveSpokenUtterance],
+  );
+
   const startSession = async () => {
     setMicNotice(null);
+    setSaveToast(null);
     if (!startedAtMs) setStartedAtMs(Date.now());
     setStatus('live');
     void wakeLockRef.current.acquire();
-    if (!monitorRef.current) {
-      monitorRef.current = new LiveAudioMonitor();
-    }
-    const res = await monitorRef.current.startMicMonitor((level) => {
-      setMicLevel(antiEchoGate.isMicMuted() ? 0 : level);
-    });
-    if (!res.ok) {
-      setMicNotice(
-        `Microphone unavailable (${res.error ?? 'permission blocked'}). You can still test bilingual captions, summaries, and offline TTS below.`,
-      );
-    }
+    await startLiveSpeechCapture(sourceLangRef.current);
   };
 
   const pauseSession = () => {
-    monitorRef.current?.stopMicMonitor();
+    speechRef.current?.stop();
     void wakeLockRef.current.release();
     setMicLevel(0);
     setSystemLevel(0);
+    setInterimText('');
     setStatus('paused');
   };
 
@@ -225,11 +348,13 @@ export function MeetingStudioView({
   };
 
   const stopAndFinalize = async (saveToVault: boolean) => {
-    monitorRef.current?.stopMicMonitor();
+    speechRef.current?.stop();
     void wakeLockRef.current.release();
     ttsAdapter.stop();
     setMicLevel(0);
     setSystemLevel(0);
+    setInterimText('');
+    setSpeechEngine(null);
     setStatus('idle');
 
     if (incognito) {
@@ -264,35 +389,6 @@ export function MeetingStudioView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoStartTrigger]);
 
-  const appendSegment = (input: {
-    speaker: SpeakerChannel;
-    detectedLanguage: string;
-    originalText: string;
-    translatedText: string;
-  }) => {
-    const seg: TranscriptSegment = {
-      id: crypto.randomUUID(),
-      timestampMs: Date.now(),
-      offsetMs: elapsedMs,
-      speaker: input.speaker,
-      detectedLanguage: input.detectedLanguage,
-      originalText: input.originalText,
-      translatedText: input.translatedText || input.originalText,
-      targetLanguage: targetLang,
-      pinned: false,
-    };
-    setSegments((prev) => [...prev, seg]);
-    onLatestCaptionChange(seg);
-
-    if (earbudDubbing && seg.translatedText) {
-      void ttsAdapter.speak({
-        text: seg.translatedText,
-        languageCode: targetLang,
-        rate: settings.ttsSpeed,
-      });
-    }
-  };
-
   const addSampleUtterance = () => {
     const sample = SAMPLE_MULTILINGUAL_TURNS[sampleCursor % SAMPLE_MULTILINGUAL_TURNS.length];
     if (!sample) return;
@@ -300,13 +396,26 @@ export function MeetingStudioView({
     appendSegment(sample);
   };
 
-  const addCustomUtterance = () => {
-    if (!draftOriginal.trim()) return;
+  const addCustomUtterance = async () => {
+    const clean = draftOriginal.trim();
+    if (!clean) return;
+    let translated = draftTranslated.trim();
+    let detected = draftLang;
+    if (!translated) {
+      const res = await translateOffline({
+        text: clean,
+        sourceLang: draftLang,
+        targetLang: targetLangRef.current,
+        fallbackSourceLang: draftLang,
+      });
+      translated = res.translatedText;
+      detected = res.detectedLang;
+    }
     appendSegment({
       speaker: draftSpeaker,
-      detectedLanguage: draftLang,
-      originalText: draftOriginal.trim(),
-      translatedText: draftTranslated.trim() || draftOriginal.trim(),
+      detectedLanguage: detected,
+      originalText: clean,
+      translatedText: translated || clean,
     });
     setDraftOriginal('');
     setDraftTranslated('');
@@ -345,8 +454,8 @@ export function MeetingStudioView({
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <div className="card">
         <div className="card-header">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: '1 1 240px' }}>
-            <Radio size={18} color={status === 'live' ? '#34d399' : '#38bdf8'} />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: '1 1 240px', minWidth: 0 }}>
+            <Radio size={18} color={status === 'live' ? '#34d399' : '#38bdf8'} style={{ flexShrink: 0 }} />
             <input
               type="text"
               className="input"
@@ -396,7 +505,7 @@ export function MeetingStudioView({
               <option value="earbuds-loopback">
                 {capabilities.supportsSystemLoopback
                   ? 'Earbuds / Wired Loopback (You + Meeting)'
-                  : 'Earbuds / Wired Loopback (Desktop — use LAN Bridge on mobile)'}
+                  : 'Earbuds Loopback (Desktop / LAN Bridge)'}
               </option>
               <option value="device-speaker">Device Speaker (Single Mic, Echo-Safe)</option>
               <option value="lan-bridge">Local Wi-Fi Bridge (Paired Device)</option>
@@ -408,7 +517,13 @@ export function MeetingStudioView({
             <select
               className="select"
               value={sourceLang}
-              onChange={(e) => setSourceLang(e.target.value)}
+              onChange={(e) => {
+                const nextLang = e.target.value;
+                setSourceLang(nextLang);
+                if (status === 'live') {
+                  void startLiveSpeechCapture(nextLang);
+                }
+              }}
             >
               <option value={AUTO_DETECT_LANGUAGE.code}>{AUTO_DETECT_LANGUAGE.name}</option>
               {SUPPORTED_LANGUAGES.map((l) => (
@@ -473,19 +588,19 @@ export function MeetingStudioView({
           <div className="control-row" style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
               <Mic size={14} /> Mic
-              <span className="meter-track">
-                <span className="meter-fill" style={{ width: `${Math.round(micLevel * 100)}%` }} />
-              </span>
+              <div className="meter-track" aria-label="Live microphone level">
+                <div className="meter-fill" style={{ width: `${Math.round(micLevel * 100)}%` }} />
+              </div>
             </span>
             {audioMode === 'earbuds-loopback' && (
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <Headphones size={14} /> Earbuds
-                <span className="meter-track">
-                  <span
+                <div className="meter-track" aria-label="Earbuds loopback level">
+                  <div
                     className="meter-fill"
                     style={{ width: `${Math.round(systemLevel * 100)}%` }}
                   />
-                </span>
+                </div>
               </span>
             )}
           </div>
@@ -496,7 +611,7 @@ export function MeetingStudioView({
             <Shield size={14} /> Anti-Echo Gate Active: Mic muted while speaking translated audio
           </div>
         )}
-        {micNotice && <p className="muted">{micNotice}</p>}
+        {micNotice && <div className="status-banner accent">{micNotice}</div>}
         {saveToast && <span className="pill pill-ok">{saveToast}</span>}
       </div>
 
@@ -511,12 +626,31 @@ export function MeetingStudioView({
             </button>
           </div>
 
+          {status === 'live' && (
+            <div className="segment-card live-interim" aria-live="polite">
+              <div className="segment-meta">
+                <span className="pill pill-ok">
+                  <Mic size={12} />{' '}
+                  {speechEngine === 'android-native'
+                    ? 'On-Device Android Speech Live'
+                    : speechEngine === 'web-speech'
+                      ? 'Live Speech Recognition Active'
+                      : 'Live Audio Monitor Active'}
+                </span>
+                <span>Target: {getLanguageByCode(targetLang).name}</span>
+              </div>
+              <div style={{ fontWeight: 500 }}>
+                {interimText ? `"${interimText}..."` : 'Listening live — speak clearly now...'}
+              </div>
+            </div>
+          )}
+
           <div className="transcript-feed" aria-live="polite">
             {segments.length === 0 ? (
               <div className="segment-card">
                 <p className="muted">
-                  Press <strong>Start Live Meeting</strong> to monitor audio in RAM, or click{' '}
-                  <strong>+ Simulate Live Multilingual Turn</strong> to preview auto-detected Japanese, Bahasa Melayu,
+                  Press <strong>Start Live Meeting</strong> and speak to transcribe &amp; translate in real time,
+                  or click <strong>+ Simulate Live Multilingual Turn</strong> to preview Japanese, Bahasa Melayu,
                   Tamil, and English captions with real-time rolling summaries and export.
                 </p>
               </div>
@@ -601,11 +735,15 @@ export function MeetingStudioView({
                 type="text"
                 className="input"
                 style={{ flex: '1 1 180px' }}
-                placeholder="Translated phrase (optional)..."
+                placeholder="Translated phrase (auto if blank)..."
                 value={draftTranslated}
                 onChange={(e) => setDraftTranslated(e.target.value)}
               />
-              <button type="button" className="btn btn-sm btn-primary" onClick={addCustomUtterance}>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => void addCustomUtterance()}
+              >
                 Add
               </button>
             </div>
@@ -684,7 +822,11 @@ export function MeetingStudioView({
                 type="button"
                 className="btn btn-sm btn-primary"
                 disabled={segments.length === 0}
-                onClick={() => void onSessionSaved(buildCurrentSessionObject()).then(() => setSaveToast('Snapshot encrypted in vault.'))}
+                onClick={() =>
+                  void onSessionSaved(buildCurrentSessionObject()).then(() =>
+                    setSaveToast('Snapshot encrypted in vault.'),
+                  )
+                }
               >
                 <Save size={14} /> Save Snapshot
               </button>

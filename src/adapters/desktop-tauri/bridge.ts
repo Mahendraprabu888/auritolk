@@ -14,6 +14,20 @@ import {
 } from '../../core/types';
 import type { TtsAdapter, TtsSpeakOptions, VaultAdapter } from '../types';
 import { getAndroidNativeBridge, type AntiEchoGate } from '../web-pwa/antiEchoTts';
+import { getCachedAndroidLanguagePacks, MLKIT_AVG_PACK_BYTES } from '../web-pwa/translator';
+
+export interface NativeHostBridgeDto {
+  active: boolean;
+  mode: 'companion-viewer' | 'mic-offload';
+  lanEndpoint: string;
+  token: string;
+  hostPublicKeyB64: string;
+  sasCode: string;
+  expiresAtMs: number;
+  pendingDeviceName: string | null;
+  connectedDeviceName: string | null;
+  e2eCipher: string;
+}
 
 export function isTauriRuntime(): boolean {
   return (
@@ -131,26 +145,35 @@ export class DesktopTauriVault implements VaultAdapter {
       invoke<NativeStorageBreakdownDto>('vault_inspect_storage'),
       this.listInstalledModels(),
     ]);
-    const trackedModels = installed.filter(
-      (m) => m.storageBackend !== 'native-os' && !m.modelId.includes('piper'),
-    );
+    const androidMlKitPacks = getCachedAndroidLanguagePacks();
+    const androidPacksBytes = androidMlKitPacks.length * MLKIT_AVG_PACK_BYTES;
     const trackedVoices = installed.filter((m) => m.modelId.includes('piper'));
+    const modelsBytes = nativeBreakdown.modelsBytes + androidPacksBytes;
+    const installedModelCount = nativeBreakdown.installedModelCount + androidMlKitPacks.length;
     return {
       ...nativeBreakdown,
-      installedModelCount: Math.max(nativeBreakdown.installedModelCount, trackedModels.length),
+      modelsBytes,
+      totalBytes:
+        nativeBreakdown.meetingsBytes +
+        modelsBytes +
+        nativeBreakdown.voicesBytes +
+        nativeBreakdown.cacheBytes,
+      installedModelCount,
       installedVoiceCount: Math.max(nativeBreakdown.installedVoiceCount, trackedVoices.length),
     };
   }
 
   async wipeEverything(): Promise<WipeVerificationReport> {
     window.localStorage.removeItem(this.modelsCatalogKey);
+    const androidPackCount = getCachedAndroidLanguagePacks().length;
+    getAndroidNativeBridge()?.wipeLanguagePacks?.();
     const nativeReport = await invoke<NativeWipeReportDto>('vault_wipe_everything');
     return {
       verifiedZeroBytes: nativeReport.verifiedZeroBytes,
       remainingBytes: nativeReport.remainingBytes,
       keyDestroyed: nativeReport.keyDestroyed,
       meetingsCleared: nativeReport.meetingsCleared,
-      modelsCleared: nativeReport.modelsCleared,
+      modelsCleared: nativeReport.modelsCleared + androidPackCount,
       cachesCleared: true,
       completedAtMs: Date.now(),
     };
@@ -223,4 +246,23 @@ export async function subscribeNativeQuickActions(
   return listen<string>('auritolk://quick-action', (event) => {
     onAction(event.payload);
   });
+}
+
+export async function startNativeLanBridge(
+  mode: 'companion-viewer' | 'mic-offload',
+): Promise<NativeHostBridgeDto | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<NativeHostBridgeDto>('bridge_start_host', { mode });
+}
+
+export async function approveNativeLanBridgePeer(
+  approve: boolean,
+): Promise<NativeHostBridgeDto | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<NativeHostBridgeDto>('bridge_approve_peer', { approve });
+}
+
+export async function stopNativeLanBridge(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('bridge_stop_host');
 }

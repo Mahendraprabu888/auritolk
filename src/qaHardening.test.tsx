@@ -2,13 +2,18 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, write
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { AntiEchoGate, OfflineWebSpeechTtsAdapter, type AndroidNativeBridge } from './adapters/web-pwa/antiEchoTts';
 import { LiveAudioMonitor } from './adapters/web-pwa/audioMonitor';
+import { LiveSpeechController } from './adapters/web-pwa/liveSpeech';
+import { detectLanguageOffline, translateOffline } from './adapters/web-pwa/translator';
 import { OfflineFirstUpdaterAdapter, isTrustedReleaseManifestUrl } from './adapters/web-pwa/updater';
-import { CURRENT_SCHEMA_VERSION, type MeetingSession } from './core/types';
+import { CURRENT_SCHEMA_VERSION, DEFAULT_PRIVACY_SETTINGS, type MeetingSession } from './core/types';
 import { GuidesView } from './features/guides/GuidesView';
 import { copySummaryWithPrivacy, exportAsDocx, shareOrDownloadArtifact } from './features/history/exporters';
+import { VoiceInterpreterView } from './features/interpreter/VoiceInterpreterView';
+import { MeetingStudioView } from './features/meeting/MeetingStudioView';
+import { ModelsPrivacyView } from './features/models/ModelsPrivacyView';
 import { detectPlatform } from './adapters/platform';
 import { App } from './App';
 // @ts-expect-error ESM script without .d.ts
@@ -137,7 +142,7 @@ describe('Cross-Platform QA Hardening Suite', () => {
     expect(res.error).toContain('OS App Permissions');
   });
 
-  it('routes Android native TTS, FileProvider Share Sheet, and concealed clipboard through __AURITOLK_ANDROID__', async () => {
+  it('routes Android native TTS (with exact UtteranceProgressListener done event), FileProvider Share Sheet, and concealed clipboard through __AURITOLK_ANDROID__', async () => {
     const speakMock = vi.fn(() => true);
     const stopTtsMock = vi.fn();
     const shareMock = vi.fn(() => true);
@@ -151,24 +156,21 @@ describe('Cross-Platform QA Hardening Suite', () => {
     };
     (window as unknown as Record<string, unknown>).__AURITOLK_ANDROID__ = androidBridge;
 
-    vi.useFakeTimers();
-    try {
-      const gate = new AntiEchoGate(0);
-      const tts = new OfflineWebSpeechTtsAdapter(gate);
-      expect(tts.isSupported()).toBe(true);
+    const gate = new AntiEchoGate(0);
+    const tts = new OfflineWebSpeechTtsAdapter(gate);
+    expect(tts.isSupported()).toBe(true);
 
-      const speakPromise = tts.speak({ text: 'Hello Android', languageCode: 'en', rate: 1.0 });
-      expect(speakMock).toHaveBeenCalledWith('Hello Android', 'en-US', 1.0);
-      expect(gate.isMicMuted()).toBe(true);
-      await vi.runAllTimersAsync();
-      await speakPromise;
-      expect(gate.isMicMuted()).toBe(false);
+    const speakPromise = tts.speak({ text: 'Hello Android', languageCode: 'en', rate: 1.0 });
+    expect(speakMock).toHaveBeenCalledWith('Hello Android', 'en-US', 1.0);
+    expect(gate.isMicMuted()).toBe(true);
 
-      tts.stop();
-      expect(stopTtsMock).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.useRealTimers();
-    }
+    // Exact UtteranceProgressListener completion event resolves immediately without waiting for timeout
+    window.dispatchEvent(new CustomEvent('auritolk-tts-done', { detail: { utteranceId: 'u-1' } }));
+    await speakPromise;
+    expect(gate.isMicMuted()).toBe(false);
+
+    tts.stop();
+    expect(stopTtsMock).toHaveBeenCalledTimes(1);
 
     const session = makeSampleSession();
     const docx = exportAsDocx(session);
@@ -178,12 +180,283 @@ describe('Cross-Platform QA Hardening Suite', () => {
     const [filename, mime, b64] = shareMock.mock.calls[0] as unknown as [string, string, string];
     expect(filename).toBe('QA-Multilingual-Sync.docx');
     expect(mime).toContain('wordprocessingml.document');
-    // Decoded base64 starts with PK ZIP magic bytes
     expect(atob(b64).slice(0, 2)).toBe('PK');
 
     const copied = await copySummaryWithPrivacy(session, 0);
     expect(copied.copied).toBe(true);
     expect(copyMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('LiveSpeechController streams real partial/final transcripts and RMS levels from Android native SpeechRecognizer', async () => {
+    const startSttMock = vi.fn(() => true);
+    const stopSttMock = vi.fn();
+    (window as unknown as Record<string, unknown>).__AURITOLK_ANDROID__ = {
+      startSpeechRecognition: startSttMock,
+      stopSpeechRecognition: stopSttMock,
+    };
+
+    const partials: string[] = [];
+    const finals: string[] = [];
+    const levels: number[] = [];
+    const gate = new AntiEchoGate(0);
+    const controller = new LiveSpeechController();
+
+    const started = await controller.start(
+      { languageCode: 'auto', continuous: true, preferOffline: true, antiEchoGate: gate },
+      {
+        onPartial: (t) => partials.push(t),
+        onFinal: (t) => finals.push(t),
+        onLevel: (l) => levels.push(l),
+      },
+    );
+    expect(started.ok).toBe(true);
+    expect(started.engine).toBe('android-native');
+    expect(startSttMock).toHaveBeenCalledWith('auto', true, true);
+
+    window.dispatchEvent(new CustomEvent('auritolk-stt-rms', { detail: { level: 0.72 } }));
+    window.dispatchEvent(new CustomEvent('auritolk-stt-partial', { detail: { text: 'Hello can you' } }));
+    window.dispatchEvent(new CustomEvent('auritolk-stt-final', { detail: { text: 'Hello can you hear me?' } }));
+
+    expect(levels).toContain(0.72);
+    expect(partials).toContain('Hello can you');
+    expect(finals).toEqual(['Hello can you hear me?']);
+
+    controller.stop();
+    expect(stopSttMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('detectLanguageOffline & translateOffline detect scripts offline and route Android ML Kit translations', async () => {
+    expect(detectLanguageOffline('こんにちは、元気ですか')).toBe('ja');
+    expect(detectLanguageOffline('பாதுகாப்பு சோதனை முடிந்தது')).toBe('ta');
+    expect(detectLanguageOffline('Selamat pagi, terima kasih banyak')).toBe('ms');
+    expect(detectLanguageOffline('Hello, can you hear me?')).toBe('en');
+
+    const translateMock = vi.fn((reqId: string, _text: string, _src: string, dst: string) => {
+      queueMicrotask(() => {
+        window.dispatchEvent(
+          new CustomEvent('auritolk-translate-result', {
+            detail: {
+              reqId,
+              detectedLang: 'ms',
+              targetLang: dst,
+              translatedText: 'Good morning, thank you very much.',
+              engine: 'mlkit-on-device',
+              error: '',
+            },
+          }),
+        );
+      });
+      return true;
+    });
+
+    (window as unknown as Record<string, unknown>).__AURITOLK_ANDROID__ = {
+      translateText: translateMock,
+    };
+
+    const res = await translateOffline({
+      text: 'Selamat pagi, terima kasih banyak',
+      sourceLang: 'auto',
+      targetLang: 'en',
+    });
+    expect(res.engine).toBe('mlkit-on-device');
+    expect(res.detectedLang).toBe('ms');
+    expect(res.translatedText).toBe('Good morning, thank you very much.');
+  });
+
+  it('MeetingStudioView transcribes real spoken audio into Live Bilingual Captions and Live Rolling Summary', async () => {
+    const startSttMock = vi.fn(() => true);
+    const stopSttMock = vi.fn();
+    const translateMock = vi.fn((reqId: string, _text: string, _src: string, dst: string) => {
+      queueMicrotask(() => {
+        window.dispatchEvent(
+          new CustomEvent('auritolk-translate-result', {
+            detail: {
+              reqId,
+              detectedLang: 'ja',
+              targetLang: dst,
+              translatedText: 'Let us ship version two tomorrow.',
+              engine: 'mlkit-on-device',
+              error: '',
+            },
+          }),
+        );
+      });
+      return true;
+    });
+
+    (window as unknown as Record<string, unknown>).__AURITOLK_ANDROID__ = {
+      startSpeechRecognition: startSttMock,
+      stopSpeechRecognition: stopSttMock,
+      translateText: translateMock,
+    };
+
+    const gate = new AntiEchoGate(0);
+    const tts = new OfflineWebSpeechTtsAdapter(gate);
+    const caps = detectPlatform('Mozilla/5.0 (Linux; Android 15)');
+
+    render(
+      <MeetingStudioView
+        capabilities={caps}
+        settings={DEFAULT_PRIVACY_SETTINGS}
+        ttsAdapter={tts}
+        antiEchoGate={gate}
+        autoStartTrigger={0}
+        floatingBarOpen={false}
+        onToggleFloatingBar={() => undefined}
+        onLatestCaptionChange={() => undefined}
+        onSessionSaved={async () => undefined}
+        onRecordingStateChange={() => undefined}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Start Live Meeting/i }));
+    await waitFor(() => expect(startSttMock).toHaveBeenCalledTimes(1));
+
+    // Partial caption appears immediately while speaking
+    window.dispatchEvent(new CustomEvent('auritolk-stt-partial', { detail: { text: '明日バージョン2' } }));
+    await waitFor(() => expect(screen.getByText(/明日バージョン2/)).toBeInTheDocument());
+
+    // Finalized speech translates via ML Kit and updates Live Bilingual Captions
+    window.dispatchEvent(new CustomEvent('auritolk-stt-final', { detail: { text: '明日バージョン2を出荷しましょう。' } }));
+    await waitFor(() => {
+      expect(screen.getAllByText(/Let us ship version two tomorrow\./i).length).toBeGreaterThanOrEqual(1);
+    });
+  });
+
+  it('VoiceInterpreterView listens to Guest, translates via ML Kit, speaks English aloud, and auto-replies in Guest language', async () => {
+    const startSttMock = vi.fn(() => true);
+    const stopSttMock = vi.fn();
+    const speakMock = vi.fn(() => {
+      queueMicrotask(() => {
+        window.dispatchEvent(new CustomEvent('auritolk-tts-done', { detail: { utteranceId: 'u' } }));
+      });
+      return true;
+    });
+    const translateMock = vi.fn((reqId: string, text: string, _src: string, dst: string) => {
+      queueMicrotask(() => {
+        const isGuestJapanese = /[\u3040-\u30ff]/.test(text);
+        window.dispatchEvent(
+          new CustomEvent('auritolk-translate-result', {
+            detail: {
+              reqId,
+              detectedLang: isGuestJapanese ? 'ja' : 'en',
+              targetLang: dst,
+              translatedText: isGuestJapanese ? 'Where is the exit?' : '出口はあちらです。',
+              engine: 'mlkit-on-device',
+              error: '',
+            },
+          }),
+        );
+      });
+      return true;
+    });
+
+    (window as unknown as Record<string, unknown>).__AURITOLK_ANDROID__ = {
+      startSpeechRecognition: startSttMock,
+      stopSpeechRecognition: stopSttMock,
+      translateText: translateMock,
+      speak: speakMock,
+      stopTts: vi.fn(),
+    };
+
+    const gate = new AntiEchoGate(0);
+    const tts = new OfflineWebSpeechTtsAdapter(gate);
+
+    render(
+      <VoiceInterpreterView
+        settings={DEFAULT_PRIVACY_SETTINGS}
+        ttsAdapter={tts}
+        antiEchoGate={gate}
+        autoStartTrigger={0}
+        onUpdateSettings={async () => undefined}
+        onSessionSaved={async () => undefined}
+      />,
+    );
+
+    // 1. Tap Listen to Guest -> Guest speaks Japanese -> Translated to English & spoken aloud
+    fireEvent.click(screen.getByRole('button', { name: /Listen to Guest/i }));
+    await waitFor(() => expect(startSttMock).toHaveBeenCalledTimes(1));
+    window.dispatchEvent(new CustomEvent('auritolk-stt-final', { detail: { text: '出口はどこですか？' } }));
+
+    await waitFor(() => expect(screen.getByText('Where is the exit?')).toBeInTheDocument());
+    expect(speakMock).toHaveBeenCalledWith('Where is the exit?', 'en-US', 1.0);
+
+    // 2. Tap to Speak -> You reply in English -> Auto-targets Guest's detected Japanese ('ja') & speaks Japanese!
+    fireEvent.click(screen.getByRole('button', { name: /Tap to Speak/i }));
+    await waitFor(() => expect(startSttMock).toHaveBeenCalledTimes(2));
+    window.dispatchEvent(new CustomEvent('auritolk-stt-final', { detail: { text: 'The exit is over there.' } }));
+
+    await waitFor(() => expect(screen.getByText('出口はあちらです。')).toBeInTheDocument());
+    expect(speakMock).toHaveBeenCalledWith('出口はあちらです。', 'ja-JP', 1.0);
+  });
+
+  it('ModelsPrivacyView exposes Android ML Kit Offline Translation Packs with download/delete lifecycle', async () => {
+    const downloadMock = vi.fn((langCode: string) => {
+      queueMicrotask(() => {
+        window.dispatchEvent(new CustomEvent('auritolk-packs-updated', { detail: { packs: ['en', langCode] } }));
+        window.dispatchEvent(
+          new CustomEvent('auritolk-pack-status', { detail: { langCode, status: 'ready', error: '' } }),
+        );
+      });
+      return true;
+    });
+    const deleteMock = vi.fn();
+
+    (window as unknown as Record<string, unknown>).__AURITOLK_ANDROID__ = {
+      listDownloadedLanguagePacks: () => '["en"]',
+      downloadLanguagePack: downloadMock,
+      deleteLanguagePack: deleteMock,
+    };
+
+    const caps = detectPlatform('Mozilla/5.0 (Linux; Android 15)');
+    render(
+      <ModelsPrivacyView
+        capabilities={caps}
+        settings={DEFAULT_PRIVACY_SETTINGS}
+        installedModels={[]}
+        storage={{
+          meetingsBytes: 0,
+          modelsBytes: 30_000_000,
+          voicesBytes: 0,
+          cacheBytes: 512,
+          totalBytes: 30_000_512,
+          meetingCount: 0,
+          installedModelCount: 1,
+          installedVoiceCount: 0,
+        }}
+        recordingActive={false}
+        onInstallModel={async () => undefined}
+        onDeleteModel={async () => undefined}
+        onUpdateSettings={async () => undefined}
+        onWipeEverything={async () => ({
+          verifiedZeroBytes: true,
+          remainingBytes: 0,
+          keyDestroyed: true,
+          meetingsCleared: 0,
+          modelsCleared: 1,
+          cachesCleared: true,
+          completedAtMs: Date.now(),
+        })}
+        onCheckUpdates={async () => ({
+          currentVersion: '0.2.0',
+          latestVersion: '0.2.0',
+          updateAvailable: false,
+          signatureVerified: true,
+          channel: 'android-apk-sha256',
+          releaseNotes: 'Up to date',
+          checkedAtMs: Date.now(),
+        })}
+        onLockNow={() => undefined}
+      />,
+    );
+
+    expect(screen.getByText(/On-Device Offline Translation Packs/i)).toBeInTheDocument();
+    expect(screen.getByText(/1 Installed Offline/i)).toBeInTheDocument();
+
+    const downloadButtons = screen.getAllByRole('button', { name: /^Download$/i });
+    fireEvent.click(downloadButtons[0]!);
+    expect(downloadMock).toHaveBeenCalledWith('ms');
+    await waitFor(() => expect(screen.getByText(/2 Installed Offline/i)).toBeInTheDocument());
   });
 
   it('consumes Android Home Screen Widget quick actions on launch and live intent dispatch', async () => {
@@ -198,7 +471,6 @@ describe('Cross-Platform QA Hardening Suite', () => {
     });
     expect(consumeMock).toHaveBeenCalledTimes(1);
 
-    // Live onNewIntent event switches to LAN QR Bridge
     window.dispatchEvent(new CustomEvent('auritolk-quick-action', { detail: 'bridge' }));
     await waitFor(() => {
       expect(screen.getByText(/Encrypted Local Wi-Fi Bridge/i)).toBeInTheDocument();
@@ -227,21 +499,35 @@ describe('Cross-Platform QA Hardening Suite', () => {
     );
 
     const updater = new OfflineFirstUpdaterAdapter(apiUrl);
-    const res = await updater.checkForUpdates('0.1.0');
+    const res = await updater.checkForUpdates('0.1.1');
     expect(res.updateAvailable).toBe(true);
     expect(res.latestVersion).toBe('0.2.0');
   });
 
-  it('apply-android-overlay.mjs injects MODIFY_AUDIO_SETTINGS, RECORD_AUDIO, MainActivity.kt, and avoids duplicate FileProvider', () => {
+  it('apply-android-overlay.mjs injects permissions, <queries>, ML Kit Gradle deps, custom AuriTolk icons, and MainActivity.kt idempotently', () => {
     const fakeRoot = mkdtempSync(join(tmpdir(), 'auritolk-android-qa-'));
     try {
       const templatesSrc = join(process.cwd(), 'src-tauri/android-templates');
+      const iconsSrc = join(process.cwd(), 'src-tauri/icons/android');
       const templatesDst = join(fakeRoot, 'src-tauri/android-templates');
-      const androidMain = join(fakeRoot, 'src-tauri/gen/android/app/src/main');
+      const iconsDst = join(fakeRoot, 'src-tauri/icons/android');
+      const androidApp = join(fakeRoot, 'src-tauri/gen/android/app');
+      const androidMain = join(androidApp, 'src/main');
       mkdirSync(join(androidMain, 'java/com/auritolk/app'), { recursive: true });
-      mkdirSync(join(fakeRoot, 'src-tauri'), { recursive: true });
-      // Copy real Android templates into temp dir
+      mkdirSync(join(androidMain, 'res/values'), { recursive: true });
       cpSync(templatesSrc, templatesDst, { recursive: true });
+      cpSync(iconsSrc, iconsDst, { recursive: true });
+
+      writeFileSync(
+        join(androidMain, 'res/values/colors.xml'),
+        '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n  <color name="ic_launcher_background">#FFFFFF</color>\n</resources>\n',
+        'utf8',
+      );
+      writeFileSync(
+        join(androidApp, 'build.gradle.kts'),
+        'dependencies {\n    implementation("androidx.appcompat:appcompat:1.6.1")\n}\n',
+        'utf8',
+      );
 
       const sampleManifest = `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -264,14 +550,26 @@ describe('Cross-Platform QA Hardening Suite', () => {
       expect(finalManifest).toContain('android.permission.RECORD_AUDIO');
       expect(finalManifest).toContain('android.permission.MODIFY_AUDIO_SETTINGS');
       expect(finalManifest).toContain('android.hardware.microphone');
+      expect(finalManifest).toContain('android.speech.RecognitionService');
+      expect(finalManifest).toContain('android.intent.action.TTS_SERVICE');
       expect(finalManifest).toContain('.AuriTolkAudioService');
       expect(finalManifest).toContain('.AuriTolkWidgetProvider');
-      // Must NOT duplicate Tauri's existing FileProvider
       expect(finalManifest.match(/androidx\.core\.content\.FileProvider/g)?.length).toBe(1);
-      expect(existsSync(join(androidMain, 'java/com/auritolk/app/MainActivity.kt'))).toBe(true);
-      expect(
-        readFileSync(join(androidMain, 'java/com/auritolk/app/MainActivity.kt'), 'utf8'),
-      ).toContain('__AURITOLK_ANDROID__');
+
+      const finalGradle = readFileSync(join(androidApp, 'build.gradle.kts'), 'utf8');
+      expect(finalGradle.match(/com\.google\.mlkit:language-id:17\.0\.6/g)?.length).toBe(1);
+      expect(finalGradle.match(/com\.google\.mlkit:translate:17\.0\.3/g)?.length).toBe(1);
+
+      // Custom AuriTolk launcher icons overlaid cleanly & duplicate color stripped from colors.xml
+      expect(existsSync(join(androidMain, 'res/mipmap-xxxhdpi/ic_launcher_foreground.png'))).toBe(true);
+      expect(existsSync(join(androidMain, 'res/mipmap-anydpi-v26/ic_launcher_round.xml'))).toBe(true);
+      expect(readFileSync(join(androidMain, 'res/values/ic_launcher_background.xml'), 'utf8')).toContain('#070C18');
+      expect(readFileSync(join(androidMain, 'res/values/colors.xml'), 'utf8')).not.toContain('ic_launcher_background');
+
+      const mainKt = readFileSync(join(androidMain, 'java/com/auritolk/app/MainActivity.kt'), 'utf8');
+      expect(mainKt).toContain('__AURITOLK_ANDROID__');
+      expect(mainKt).toContain('startSpeechRecognition');
+      expect(mainKt).toContain('translateText');
     } finally {
       rmSync(fakeRoot, { recursive: true, force: true });
     }

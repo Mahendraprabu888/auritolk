@@ -65,7 +65,8 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
         val sessionId: String,
         val langBcp47: String,
         val continuous: Boolean,
-        val preferOffline: Boolean
+        val preferOffline: Boolean,
+        val targetLangHint: String
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -77,6 +78,12 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
     @Volatile
     private var ttsSpeaking: Boolean = false
     private var ttsSafetyReleaseRunnable: Runnable? = null
+
+    private var whisperEngine: AuriTolkWhisperEngine? = null
+    @Volatile
+    private var usingWhisperStt: Boolean = false
+    @Volatile
+    private var sttTargetLangHint: String = "en"
 
     private var speechRecognizer: SpeechRecognizer? = null
     @Volatile
@@ -121,6 +128,70 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
         } catch (_: Throwable) {
             null
         }
+        try {
+            val engine = AuriTolkWhisperEngine(
+                applicationContext,
+                object : AuriTolkWhisperEngine.Callbacks {
+                    override fun isTtsSpeaking(): Boolean = ttsSpeaking
+
+                    override fun hasLocalMlKitPack(isoLang: String): Boolean {
+                        val clean = isoLang.trim().lowercase(Locale.ROOT)
+                        if (clean.isEmpty()) return false
+                        return cachedDownloadedPacksJson.contains("\"$clean\"")
+                    }
+
+                    override fun onState(sessionId: String, state: String) {
+                        if (state == "idle" && sessionId == activeSttSessionId) {
+                            sttActive = false
+                        }
+                        emitSttEvent("auritolk-stt-state", sessionId, JSONObject().put("state", state))
+                    }
+
+                    override fun onRms(sessionId: String, level: Double) {
+                        emitSttEvent("auritolk-stt-rms", sessionId, JSONObject().put("level", level))
+                    }
+
+                    override fun onPartial(sessionId: String, text: String) {
+                        emitSttEvent("auritolk-stt-partial", sessionId, JSONObject().put("text", text))
+                    }
+
+                    override fun onFinal(
+                        sessionId: String,
+                        text: String,
+                        detectedLang: String,
+                        englishFallback: String
+                    ) {
+                        val payload = JSONObject()
+                            .put("text", text)
+                            .put("detectedLang", detectedLang)
+                        if (englishFallback.isNotEmpty()) {
+                            payload.put("englishText", englishFallback)
+                        }
+                        emitSttEvent("auritolk-stt-final", sessionId, payload)
+                    }
+
+                    override fun onError(sessionId: String, code: String, message: String) {
+                        if (sessionId == activeSttSessionId) {
+                            sttActive = false
+                        }
+                        emitSttEvent(
+                            "auritolk-stt-error",
+                            sessionId,
+                            JSONObject().put("code", code).put("message", message)
+                        )
+                    }
+                }
+            )
+            whisperEngine = engine
+            if (pendingQuickAction == "whisper_selftest") {
+                pendingQuickAction = null
+                Thread({ engine.runSelfTest() }, "AuriTolk-WhisperSelfTest").apply { isDaemon = true }.start()
+            } else {
+                mainHandler.postDelayed({ engine.prewarmAsync() }, 1200L)
+            }
+        } catch (_: Throwable) {
+            whisperEngine = null
+        }
     }
 
     override fun onInit(status: Int) {
@@ -155,7 +226,7 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
             // Keep a 220 ms Anti-Echo tail guard so speaker echo decays before resuming mic capture
             mainHandler.postDelayed({
                 ttsSpeaking = false
-                if (sttActive && sttContinuous) {
+                if (sttActive && sttContinuous && !usingWhisperStt) {
                     beginListeningInternal(activeSttSessionId)
                 }
             }, 220L)
@@ -174,6 +245,10 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
         super.onNewIntent(intent)
         setIntent(intent)
         val action = MainActivitySecurity.extractWidgetQuickAction(intent)
+        if (action == "whisper_selftest") {
+            Thread({ whisperEngine?.runSelfTest() }, "AuriTolk-WhisperSelfTest").apply { isDaemon = true }.start()
+            return
+        }
         if (!action.isNullOrBlank()) {
             val wv = appWebView
             if (wv != null) {
@@ -195,7 +270,13 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
             val pending = pendingSttRequest
             pendingSttRequest = null
             if (granted && pending != null) {
-                startSpeechOnMainThread(pending.sessionId, pending.langBcp47, pending.continuous, pending.preferOffline)
+                startSpeechOnMainThread(
+                    pending.sessionId,
+                    pending.langBcp47,
+                    pending.continuous,
+                    pending.preferOffline,
+                    pending.targetLangHint
+                )
             } else if (!granted && pending != null) {
                 if (pending.sessionId == activeSttSessionId) {
                     sttActive = false
@@ -212,7 +293,9 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
-        stopSpeechOnMainThread(null)
+        stopSpeechOnMainThread(null, false)
+        whisperEngine?.release()
+        whisperEngine = null
         ttsSafetyReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
         tts?.stop()
         tts?.shutdown()
@@ -266,11 +349,12 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
         sessionId: String,
         langBcp47: String,
         continuous: Boolean,
-        preferOffline: Boolean
+        preferOffline: Boolean,
+        targetLangHint: String = sttTargetLangHint
     ) {
         activeSttSessionId = sessionId
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            pendingSttRequest = PendingSttRequest(sessionId, langBcp47, continuous, preferOffline)
+            pendingSttRequest = PendingSttRequest(sessionId, langBcp47, continuous, preferOffline, targetLangHint)
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO)
             return
         }
@@ -278,20 +362,43 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
         sttLangBcp47 = langBcp47.trim()
         sttContinuous = continuous
         sttPreferOffline = preferOffline
+        sttTargetLangHint = targetLangHint.ifBlank { "en" }
         sttActive = true
-        // Start from the lowest tier known to work cleanly on this OEM device
-        sttFallbackTier = if (preferOffline) rememberedMinTier else maxOf(rememberedMinTier, TIER_STANDARD_COMPAT)
         pendingRestartRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingRestartRunnable = null
 
+        // Primary engine: 100% self-contained on-device whisper.cpp + direct Android AudioRecord
+        // (zero external Google/Honor RecognitionService dependency -> zero code 9 / code 12 failures)
+        val wEngine = whisperEngine
+        if (wEngine != null && wEngine.isAvailable()) {
+            destroyRecognizerInstance()
+            usingWhisperStt = true
+            val started = wEngine.startSession(sessionId, sttLangBcp47, continuous, sttTargetLangHint)
+            if (started) {
+                return
+            }
+            usingWhisperStt = false
+        }
+
+        // Graceful fallback only if native Whisper library/model is absent
+        usingWhisperStt = false
+        sttFallbackTier = if (preferOffline) rememberedMinTier else maxOf(rememberedMinTier, TIER_STANDARD_COMPAT)
         if (!ttsSpeaking) {
             beginListeningInternal(sessionId)
         }
     }
 
-    private fun stopSpeechOnMainThread(expectedSessionId: String?) {
+    private fun stopSpeechOnMainThread(expectedSessionId: String?, flush: Boolean = false) {
         // Ignore stale stop requests if a newer session has already started
         if (!expectedSessionId.isNullOrBlank() && expectedSessionId != activeSttSessionId) {
+            return
+        }
+        if (usingWhisperStt) {
+            if (!flush) {
+                sttActive = false
+                sttContinuous = false
+            }
+            whisperEngine?.stopSession(expectedSessionId, flush)
             return
         }
         val stoppedId = activeSttSessionId
@@ -704,6 +811,20 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
 
     inner class AuriTolkAndroidBridge {
         @JavascriptInterface
+        fun setSpeechTargetLanguage(targetLang: String) {
+            sttTargetLangHint = targetLang.trim().ifBlank { "en" }
+        }
+
+        @JavascriptInterface
+        fun getSpeechEngineInfo(): String {
+            return if (whisperEngine?.isAvailable() == true) {
+                "whisper-on-device"
+            } else {
+                "android-speech-recognizer"
+            }
+        }
+
+        @JavascriptInterface
         fun startSpeechRecognition(
             sessionId: String,
             langBcp47: String,
@@ -712,15 +833,22 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
         ): Boolean {
             val safeId = sessionId.ifBlank { "stt-${System.currentTimeMillis()}" }
             runOnUiThread {
-                startSpeechOnMainThread(safeId, langBcp47, continuous, preferOffline)
+                startSpeechOnMainThread(safeId, langBcp47, continuous, preferOffline, sttTargetLangHint)
             }
             return true
         }
 
         @JavascriptInterface
+        fun finishSpeechRecognition(sessionId: String) {
+            runOnUiThread {
+                stopSpeechOnMainThread(sessionId.ifBlank { null }, flush = true)
+            }
+        }
+
+        @JavascriptInterface
         fun stopSpeechRecognition(sessionId: String) {
             runOnUiThread {
-                stopSpeechOnMainThread(sessionId.ifBlank { null })
+                stopSpeechOnMainThread(sessionId.ifBlank { null }, flush = false)
             }
         }
 
@@ -839,6 +967,11 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
 
         @JavascriptInterface
         fun wipeLanguagePacks(): Boolean {
+            try {
+                File(filesDir, "models").deleteRecursively()
+            } catch (_: Throwable) {
+                // Ignore
+            }
             return try {
                 val manager = RemoteModelManager.getInstance()
                 manager.getDownloadedModels(TranslateRemoteModel::class.java)

@@ -9,9 +9,9 @@ import {
   Shield,
   Volume2,
 } from 'lucide-react';
-import { LiveSpeechController } from '../../adapters/web-pwa/liveSpeech';
+import { LiveSpeechController, type LiveSpeechFinalMeta } from '../../adapters/web-pwa/liveSpeech';
 import { translateOffline } from '../../adapters/web-pwa/translator';
-import type { AntiEchoGate } from '../../adapters/web-pwa/antiEchoTts';
+import { getAndroidNativeBridge, type AntiEchoGate } from '../../adapters/web-pwa/antiEchoTts';
 import type { TtsAdapter } from '../../adapters/types';
 import { AUTO_DETECT_LANGUAGE, SUPPORTED_LANGUAGES, getLanguageByCode } from '../../core/languages';
 import { buildOfflineSummary } from '../../core/summarizer';
@@ -110,13 +110,20 @@ export function VoiceInterpreterView({
   }, []);
 
   const processSpokenTurn = useCallback(
-    async (side: 'you' | 'partner', spokenText: string, explicitTranslated?: string) => {
+    async (
+      side: 'you' | 'partner',
+      spokenText: string,
+      explicitTranslated?: string,
+      speechMeta?: LiveSpeechFinalMeta,
+    ) => {
       const clean = spokenText.trim();
       if (!clean) return;
 
       const userLang = myLangRef.current;
       const guestSelection = partnerLangRef.current;
-      const srcLang = side === 'you' ? userLang : guestSelection;
+      const rawSrcLang = side === 'you' ? userLang : guestSelection;
+      const srcLang =
+        rawSrcLang === 'auto' && speechMeta?.detectedLang ? speechMeta.detectedLang : rawSrcLang;
       let dstLang =
         side === 'you'
           ? guestSelection === 'auto'
@@ -137,6 +144,7 @@ export function VoiceInterpreterView({
             sourceLang: srcLang,
             targetLang: dstLang,
             fallbackSourceLang: side === 'you' ? userLang : 'en',
+            pretranslatedEnglish: speechMeta?.englishText,
           });
           detected = result.detectedLang;
           spokenOut = result.translatedText || clean;
@@ -180,7 +188,12 @@ export function VoiceInterpreterView({
 
   const toggleListening = async (side: 'you' | 'partner') => {
     if (listeningSide === side) {
-      stopListening();
+      if (getAndroidNativeBridge()?.finishSpeechRecognition) {
+        // Flush & transcribe any audio already captured on embedded Whisper instead of discarding it
+        speechRef.current?.finishCapture();
+      } else {
+        stopListening();
+      }
       return;
     }
     setMicNotice(null);
@@ -192,20 +205,28 @@ export function VoiceInterpreterView({
     }
 
     const listenLang = side === 'you' ? myLangRef.current : partnerLangRef.current;
+    const expectedTargetLang =
+      side === 'partner'
+        ? myLangRef.current
+        : partnerLangRef.current === 'auto'
+          ? (lastDetectedPartnerLangRef.current ?? myLangRef.current)
+          : partnerLangRef.current;
+
     const res = await speechRef.current.start(
       {
         languageCode: listenLang,
+        targetLanguageCode: expectedTargetLang,
         continuous: false,
         preferOffline: true,
         antiEchoGate,
       },
       {
         onPartial: (text) => setInterimText(text),
-        onFinal: (text) => {
+        onFinal: (text, meta) => {
           setListeningSide('idle');
           setInterimText('');
           setMicLevel(0);
-          void processSpokenTurn(side, text);
+          void processSpokenTurn(side, text, undefined, meta);
         },
         onLevel: (level) => setMicLevel(antiEchoGate.isMicMuted() ? 0 : level),
         onError: (message) => {
@@ -390,7 +411,10 @@ export function VoiceInterpreterView({
         ) : (
           <div className="status-banner ok">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: '1 1 220px' }}>
-              <Shield size={15} style={{ flexShrink: 0 }} /> Anti-Echo Feedback Gate Armed · Offline Native OS Voices Ready
+              <Shield size={15} style={{ flexShrink: 0 }} />{' '}
+              {getAndroidNativeBridge()?.getSpeechEngineInfo?.() === 'whisper-on-device'
+                ? 'Anti-Echo Gate Armed · Embedded On-Device Whisper AI (99 Languages) + Offline Voices Ready'
+                : 'Anti-Echo Feedback Gate Armed · Offline Native OS Voices Ready'}
             </span>
             {listeningSide !== 'idle' && (
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>

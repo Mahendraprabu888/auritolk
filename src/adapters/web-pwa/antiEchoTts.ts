@@ -69,12 +69,15 @@ export class AntiEchoGate {
 }
 
 export interface AndroidNativeBridge {
+  setSpeechTargetLanguage?: (targetLang: string) => void;
+  getSpeechEngineInfo?: () => string;
   startSpeechRecognition?: (
     sessionId: string,
     langBcp47: string,
     continuous: boolean,
     preferOffline: boolean,
   ) => boolean;
+  finishSpeechRecognition?: (sessionId: string) => void;
   stopSpeechRecognition?: (sessionId: string) => void;
   translateText?: (
     reqId: string,

@@ -15,10 +15,14 @@ import {
   Square,
   Volume2,
 } from 'lucide-react';
-import { LiveSpeechController, type SpeechEngineKind } from '../../adapters/web-pwa/liveSpeech';
+import {
+  LiveSpeechController,
+  type LiveSpeechFinalMeta,
+  type SpeechEngineKind,
+} from '../../adapters/web-pwa/liveSpeech';
 import { translateOffline } from '../../adapters/web-pwa/translator';
 import { WakeLockManager } from '../../adapters/web-pwa/wakeLock';
-import type { AntiEchoGate } from '../../adapters/web-pwa/antiEchoTts';
+import { getAndroidNativeBridge, type AntiEchoGate } from '../../adapters/web-pwa/antiEchoTts';
 import type { TtsAdapter } from '../../adapters/types';
 import type { PlatformCapabilities } from '../../adapters/platform';
 import { AUTO_DETECT_LANGUAGE, SUPPORTED_LANGUAGES, getLanguageByCode } from '../../core/languages';
@@ -239,14 +243,19 @@ export function MeetingStudioView({
   );
 
   const handleLiveSpokenUtterance = useCallback(
-    async (spokenText: string) => {
+    async (spokenText: string, speechMeta?: LiveSpeechFinalMeta) => {
       const clean = spokenText.trim();
       if (!clean) return;
+      const effectiveSource =
+        sourceLangRef.current === 'auto' && speechMeta?.detectedLang
+          ? speechMeta.detectedLang
+          : sourceLangRef.current;
       const result = await translateOffline({
         text: clean,
-        sourceLang: sourceLangRef.current,
+        sourceLang: effectiveSource,
         targetLang: targetLangRef.current,
         fallbackSourceLang: settingsRef.current.defaultNativeLanguage,
+        pretranslatedEnglish: speechMeta?.englishText,
       });
       if (result.notice) {
         setMicNotice(result.notice);
@@ -270,15 +279,16 @@ export function MeetingStudioView({
       const res = await speechRef.current.start(
         {
           languageCode: langCode,
+          targetLanguageCode: targetLangRef.current,
           continuous: true,
           preferOffline: true,
           antiEchoGate,
         },
         {
           onPartial: (text) => setInterimText(text),
-          onFinal: (text) => {
+          onFinal: (text, meta) => {
             setInterimText('');
-            void handleLiveSpokenUtterance(text);
+            void handleLiveSpokenUtterance(text, meta);
           },
           onLevel: (level) => setMicLevel(antiEchoGate.isMicMuted() ? 0 : level),
           onError: (message, code) => {
@@ -539,7 +549,11 @@ export function MeetingStudioView({
             <select
               className="select"
               value={targetLang}
-              onChange={(e) => setTargetLang(e.target.value)}
+              onChange={(e) => {
+                const nextTarget = e.target.value;
+                setTargetLang(nextTarget);
+                getAndroidNativeBridge()?.setSpeechTargetLanguage?.(nextTarget);
+              }}
             >
               {SUPPORTED_LANGUAGES.map((l) => (
                 <option key={l.code} value={l.code}>

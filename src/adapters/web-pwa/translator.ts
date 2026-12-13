@@ -5,13 +5,14 @@ export interface OfflineTranslationInput {
   sourceLang: string;
   targetLang: string;
   fallbackSourceLang?: string;
+  pretranslatedEnglish?: string;
 }
 
 export interface OfflineTranslationResult {
   detectedLang: string;
   targetLang: string;
   translatedText: string;
-  engine: 'mlkit-on-device' | 'browser-translator' | 'same-language' | 'offline-passthrough';
+  engine: 'mlkit-on-device' | 'whisper-on-device' | 'browser-translator' | 'same-language' | 'offline-passthrough';
   needsPack?: boolean;
   notice?: string;
 }
@@ -151,7 +152,27 @@ export async function translateOffline(
     };
   }
 
+  const pretranslatedEn = input.pretranslatedEnglish?.trim() ?? '';
   const androidBridge = getAndroidNativeBridge();
+
+  // If embedded Whisper already produced a 100% offline 99-language -> English translation
+  // (when ML Kit's pack wasn't locally cached), return it instantaneously with zero download wait!
+  if (pretranslatedEn && target === 'en' && input.sourceLang !== 'en') {
+    const resolvedDetected =
+      input.sourceLang === 'auto'
+        ? detectLanguageOffline(clean, baseLang(input.fallbackSourceLang ?? 'en'))
+        : baseLang(input.sourceLang);
+    const cachedPacks = getCachedAndroidLanguagePacks();
+    if (resolvedDetected !== 'en' && !cachedPacks.includes(resolvedDetected)) {
+      return {
+        detectedLang: resolvedDetected,
+        targetLang: 'en',
+        translatedText: pretranslatedEn,
+        engine: 'whisper-on-device',
+      };
+    }
+  }
+
   if (androidBridge?.translateText) {
     const reqId = `tr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const fallbackSrc = baseLang(input.fallbackSourceLang ?? 'en');
@@ -184,6 +205,13 @@ export async function translateOffline(
             targetLang: target,
             translatedText: detail.translatedText || clean,
             engine: 'mlkit-on-device',
+          });
+        } else if (pretranslatedEn && target === 'en') {
+          resolve({
+            detectedLang: detected,
+            targetLang: 'en',
+            translatedText: pretranslatedEn,
+            engine: 'whisper-on-device',
           });
         } else {
           resolve({

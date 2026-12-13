@@ -87,6 +87,14 @@ export function applyAndroidOverlay(projectRoot = process.cwd()) {
         gradleUpdated = true;
       }
     }
+    // Keep bundled Whisper GGML model (.bin) uncompressed so AAssetManager streams it with zero CPU overhead
+    if (gradle.includes('android {') && !gradle.includes('noCompress += "bin"')) {
+      gradle = gradle.replace(
+        /android\s*\{/,
+        'android {\n    androidResources {\n        noCompress += "bin"\n    }',
+      );
+      gradleUpdated = true;
+    }
     if (gradleUpdated) {
       writeFileSync(gradlePath, gradle, 'utf8');
     }

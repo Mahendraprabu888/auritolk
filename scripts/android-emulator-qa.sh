@@ -36,6 +36,30 @@ if ! echo "$WIN_DUMP" | grep -qE "FLAG_SECURE|SECURE"; then
 fi
 echo "Verified FLAG_SECURE active on MainActivity"
 
+echo "=== Running Real On-Device whisper.cpp Native Load + Inference Self-Test on Android 14 Emulator ==="
+adb shell am start -W -n com.auritolk.app/.MainActivity -e auritolk_quick_action whisper_selftest
+WHISPER_OK=""
+for _ in $(seq 1 20); do
+  sleep 2
+  WHISPER_LOG=$(adb logcat -d -s AuriTolkWhisper:I AuriTolkWhisper:E AuriTolkWhisperJNI:I AuriTolkWhisperJNI:E || true)
+  if echo "$WHISPER_LOG" | grep -q "AURITOLK_WHISPER_SELFTEST_OK"; then
+    WHISPER_OK="1"
+    echo "$WHISPER_LOG" | grep "AURITOLK_WHISPER_SELFTEST_OK" | tail -n 1
+    break
+  fi
+  if echo "$WHISPER_LOG" | grep -q "AURITOLK_WHISPER_SELFTEST_FAIL"; then
+    echo "WHISPER SELF-TEST FAILED ON ANDROID 14 EMULATOR:"
+    echo "$WHISPER_LOG"
+    exit 1
+  fi
+done
+if [ -z "$WHISPER_OK" ]; then
+  echo "WHISPER SELF-TEST TIMED OUT ON ANDROID 14 EMULATOR!"
+  adb logcat -d -s AuriTolkWhisper:V AuriTolkWhisperJNI:V AndroidRuntime:E | tail -n 60
+  exit 1
+fi
+echo "Verified real native whisper.cpp (libauritolk_whisper.so + ggml-tiny-q5_1.bin) inference on Android 14!"
+
 echo "=== Granting RECORD_AUDIO & testing Widget deep links + touch interaction ==="
 adb shell pm grant com.auritolk.app android.permission.RECORD_AUDIO
 for action in interpreter bridge history meeting; do

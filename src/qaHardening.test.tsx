@@ -622,7 +622,7 @@ describe('Cross-Platform QA Hardening Suite', () => {
       );
       writeFileSync(
         join(androidApp, 'build.gradle.kts'),
-        'dependencies {\n    implementation("androidx.appcompat:appcompat:1.6.1")\n}\n',
+        'android {\n    compileSdk = 35\n}\ndependencies {\n    implementation("androidx.appcompat:appcompat:1.6.1")\n}\n',
         'utf8',
       );
 
@@ -656,6 +656,7 @@ describe('Cross-Platform QA Hardening Suite', () => {
       const finalGradle = readFileSync(join(androidApp, 'build.gradle.kts'), 'utf8');
       expect(finalGradle.match(/com\.google\.mlkit:language-id:17\.0\.6/g)?.length).toBe(1);
       expect(finalGradle.match(/com\.google\.mlkit:translate:17\.0\.3/g)?.length).toBe(1);
+      expect(finalGradle.match(/noCompress \+= "bin"/g)?.length).toBe(1);
 
       const finalProguard = readFileSync(join(androidApp, 'proguard-rules.pro'), 'utf8');
       expect(finalProguard).toContain('com.google.firebase.components.ComponentRegistrar');
@@ -672,9 +673,84 @@ describe('Cross-Platform QA Hardening Suite', () => {
       const mainKt = readFileSync(join(androidMain, 'java/com/auritolk/app/MainActivity.kt'), 'utf8');
       expect(mainKt).toContain('__AURITOLK_ANDROID__');
       expect(mainKt).toContain('startSpeechRecognition');
+      expect(mainKt).toContain('finishSpeechRecognition');
+      expect(mainKt).toContain('AuriTolkWhisperEngine');
       expect(mainKt).toContain('translateText');
+      expect(existsSync(join(androidMain, 'java/com/auritolk/app/AuriTolkWhisperNative.kt'))).toBe(true);
+      expect(existsSync(join(androidMain, 'java/com/auritolk/app/AuriTolkWhisperEngine.kt'))).toBe(true);
     } finally {
       rmSync(fakeRoot, { recursive: true, force: true });
     }
+  });
+
+  it('VoiceInterpreterView uses embedded Whisper detectedLang + offline English fallback and flushes capture on Stop Listening', async () => {
+    let activeSid = '';
+    const startSttMock = vi.fn((sessionId: string) => {
+      activeSid = sessionId;
+      return true;
+    });
+    const finishSttMock = vi.fn((sessionId: string) => {
+      queueMicrotask(() => {
+        // Simulate Whisper finishing Mandarin Chinese transcription + direct offline English fallback
+        window.dispatchEvent(
+          new CustomEvent('auritolk-stt-final', {
+            detail: {
+              sessionId,
+              text: '我们去了一个郊区的公园徒步。',
+              detectedLang: 'zh',
+              englishText: 'We went hiking in a suburban park.',
+            },
+          }),
+        );
+        window.dispatchEvent(
+          new CustomEvent('auritolk-stt-state', { detail: { sessionId, state: 'idle' } }),
+        );
+      });
+    });
+    const speakMock = vi.fn(() => {
+      queueMicrotask(() => {
+        window.dispatchEvent(new CustomEvent('auritolk-tts-done', { detail: { utteranceId: 'u-zh' } }));
+      });
+      return true;
+    });
+
+    (window as unknown as Record<string, unknown>).__AURITOLK_ANDROID__ = {
+      getSpeechEngineInfo: () => 'whisper-on-device',
+      setSpeechTargetLanguage: vi.fn(),
+      startSpeechRecognition: startSttMock,
+      finishSpeechRecognition: finishSttMock,
+      stopSpeechRecognition: vi.fn(),
+      listDownloadedLanguagePacks: () => '["en"]',
+      speak: speakMock,
+      stopTts: vi.fn(),
+    };
+
+    const gate = new AntiEchoGate(0);
+    const tts = new OfflineWebSpeechTtsAdapter(gate);
+
+    render(
+      <VoiceInterpreterView
+        settings={DEFAULT_PRIVACY_SETTINGS}
+        ttsAdapter={tts}
+        antiEchoGate={gate}
+        autoStartTrigger={0}
+        onUpdateSettings={async () => undefined}
+        onSessionSaved={async () => undefined}
+      />,
+    );
+
+    expect(screen.getByText(/Embedded On-Device Whisper AI \(99 Languages\)/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Listen to Guest/i }));
+    await waitFor(() => expect(startSttMock).toHaveBeenCalledTimes(1));
+
+    // User taps Stop Listening while speaking -> flushes & transcribes Mandarin -> English 100% offline!
+    fireEvent.click(screen.getByRole('button', { name: /Stop Listening/i }));
+    expect(finishSttMock).toHaveBeenCalledWith(activeSid);
+
+    await waitFor(() => {
+      expect(screen.getByText('We went hiking in a suburban park.')).toBeInTheDocument();
+    });
+    expect(speakMock).toHaveBeenCalledWith('We went hiking in a suburban park.', 'en-US', 1.0);
   });
 });

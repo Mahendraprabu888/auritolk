@@ -119,6 +119,12 @@ jobs:
         run: |
           npx tauri android init --ci
           node scripts/apply-android-overlay.mjs
+      - name: Build Embedded On-Device whisper.cpp & Bundle Verified 99-Language Model
+        run: |
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y cmake ninja-build
+          fi
+          bash scripts/build-android-whisper.sh
       - name: Build Android Release APK (Phone ARM + x86_64 Emulator QA)
         run: |
           npx tauri android build --apk --ci --target aarch64 --target armv7

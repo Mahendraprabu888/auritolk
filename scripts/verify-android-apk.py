@@ -134,7 +134,10 @@ def verify_apk(apk_path: pathlib.Path, resources_txt_path: pathlib.Path | None =
         bridge_cls = "Lcom/auritolk/app/MainActivity$AuriTolkAndroidBridge;"
         assert bridge_cls in all_classes, f"Missing {bridge_cls} in DEX"
         for method in (
+            "virtual:setSpeechTargetLanguage",
+            "virtual:getSpeechEngineInfo",
             "virtual:startSpeechRecognition",
+            "virtual:finishSpeechRecognition",
             "virtual:stopSpeechRecognition",
             "virtual:translateText",
             "virtual:downloadLanguagePack",
@@ -145,6 +148,31 @@ def verify_apk(apk_path: pathlib.Path, resources_txt_path: pathlib.Path | None =
             "virtual:shareOrSaveFile",
         ):
             assert method in all_classes[bridge_cls], f"Missing {method} on {bridge_cls}"
+
+        # 1b. Verify embedded on-device whisper.cpp JNI class, native .so & SHA-256 verified 99-language model
+        whisper_native_cls = "Lcom/auritolk/app/AuriTolkWhisperNative;"
+        assert whisper_native_cls in all_classes, f"Missing {whisper_native_cls} in DEX"
+        for wmethod in (
+            "direct:initFromAsset",
+            "direct:initFromFile",
+            "direct:freeContext",
+            "direct:transcribeUtf8",
+            "direct:getSystemInfoUtf8",
+        ):
+            assert wmethod in all_classes[whisper_native_cls], (
+                f"R8 stripped JNI method {wmethod} from {whisper_native_cls}: {all_classes[whisper_native_cls]}"
+            )
+
+        so_entries = [n for n in z.namelist() if n.endswith("/libauritolk_whisper.so")]
+        assert len(so_entries) >= 1, "Missing native libauritolk_whisper.so in APK jniLibs!"
+
+        model_entry = "assets/models/ggml-tiny-q5_1.bin"
+        assert model_entry in z.namelist(), f"Missing bundled Whisper model {model_entry} in APK!"
+        expected_model_sha = "818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7"
+        actual_model_sha = hashlib.sha256(z.read(model_entry)).hexdigest()
+        assert actual_model_sha == expected_model_sha, (
+            f"Bundled {model_entry} SHA-256 mismatch: expected {expected_model_sha}, got {actual_model_sha}"
+        )
 
         # 2. Verify ALL ML Kit ComponentRegistrars keep <init>() and getComponents() (R8 Full Mode check!)
         required_registrars = (

@@ -4,9 +4,14 @@ import { LiveAudioMonitor } from './audioMonitor';
 
 export type SpeechEngineKind = 'android-native' | 'web-speech' | 'audio-only';
 
+export interface LiveSpeechFinalMeta {
+  detectedLang?: string;
+  englishText?: string;
+}
+
 export interface LiveSpeechCallbacks {
   onPartial?: (text: string) => void;
-  onFinal: (text: string) => void;
+  onFinal: (text: string, meta?: LiveSpeechFinalMeta) => void;
   onLevel?: (level: number) => void;
   onError?: (message: string, code?: string) => void;
   onStateChange?: (state: 'idle' | 'listening') => void;
@@ -14,6 +19,7 @@ export interface LiveSpeechCallbacks {
 
 export interface LiveSpeechStartOptions {
   languageCode: string;
+  targetLanguageCode?: string;
   continuous: boolean;
   preferOffline?: boolean;
   antiEchoGate?: AntiEchoGate;
@@ -124,6 +130,9 @@ export class LiveSpeechController {
       this.engine = 'android-native';
       this.active = true;
       this.attachAndroidListeners(sessionId, options.antiEchoGate);
+      if (options.targetLanguageCode && androidBridge.setSpeechTargetLanguage) {
+        androidBridge.setSpeechTargetLanguage(options.targetLanguageCode);
+      }
       const started = androidBridge.startSpeechRecognition(
         sessionId,
         this.lastLangBcp47,
@@ -214,13 +223,27 @@ export class LiveSpeechController {
       }
     };
     const onFinal = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ sessionId?: string; text?: string }>).detail;
+      const detail = (
+        ev as CustomEvent<{
+          sessionId?: string;
+          text?: string;
+          detectedLang?: string;
+          englishText?: string;
+        }>
+      ).detail;
       if (!this.active || this.currentSessionId !== sessionId || !this.matchesSession(detail, sessionId)) {
         return;
       }
       this.callbacks?.onPartial?.('');
       if (detail?.text) {
-        this.callbacks?.onFinal(detail.text);
+        const meta: LiveSpeechFinalMeta | undefined =
+          detail.detectedLang || detail.englishText
+            ? {
+                detectedLang: detail.detectedLang || undefined,
+                englishText: detail.englishText || undefined,
+              }
+            : undefined;
+        this.callbacks?.onFinal(detail.text, meta);
       }
     };
     const onRms = (ev: Event) => {
@@ -366,6 +389,21 @@ export class LiveSpeechController {
       this.antiEchoUnsub();
       this.antiEchoUnsub = null;
     }
+  }
+
+  /**
+   * Stops active capture while flushing & transcribing any speech already buffered
+   * on embedded Android Whisper (so tapping "Stop Listening" translates what was just spoken).
+   */
+  finishCapture(): void {
+    if (this.active && this.engine === 'android-native') {
+      const bridge = getAndroidNativeBridge();
+      if (bridge?.finishSpeechRecognition) {
+        bridge.finishSpeechRecognition(this.currentSessionId);
+        return;
+      }
+    }
+    this.stop();
   }
 
   stop(silent = false): void {

@@ -223,21 +223,24 @@ def verify_apk(apk_path: pathlib.Path, resources_txt_path: pathlib.Path | None =
 
         # 4. Verify ALL Manifest-referenced ML Kit / Firebase ComponentRegistrars (incl. all 5 OCR packs)
         #    retain BOTH <init>() and getComponents() in DEX!
-        am_strings = sorted(
-            set(s.decode("utf-16le") for s in re.findall(rb"(?:[\x20-\x7e]\x00){4,}", am))
+        am_text = "\n".join(
+            [s.decode("utf-16le") for s in re.findall(rb"(?:[\x20-\x7e]\x00){4,}", am)]
+            + [s.decode("ascii") for s in re.findall(rb"[\x20-\x7e]{10,}", am)]
         )
-        manifest_registrars = 0
-        for s in am_strings:
-            if s.startswith("com.firebase.components:"):
-                manifest_registrars += 1
-                cls_desc = "L" + s.split(":", 1)[1].replace(".", "/") + ";"
-                assert cls_desc in all_classes and "direct:<init>" in all_classes[cls_desc], (
-                    f"Manifest registrar {cls_desc} missing <init>() in DEX"
-                )
-                assert "virtual:getComponents" in all_classes[cls_desc], (
-                    f"Manifest registrar {cls_desc} missing getComponents() in DEX: {all_classes[cls_desc]}"
-                )
-        assert manifest_registrars >= 5, f"Expected >=5 ML Kit registrars in Manifest, found {manifest_registrars}"
+        manifest_registrars = sorted(
+            set(re.findall(r"com\.google\.firebase\.components:([A-Za-z0-9_.$]+)", am_text))
+        )
+        assert len(manifest_registrars) >= 5, (
+            f"Expected >=5 ML Kit registrars in Manifest, found {len(manifest_registrars)}: {manifest_registrars}"
+        )
+        for reg_fqcn in manifest_registrars:
+            cls_desc = "L" + reg_fqcn.replace(".", "/") + ";"
+            assert cls_desc in all_classes and "direct:<init>" in all_classes[cls_desc], (
+                f"Manifest registrar {cls_desc} missing <init>() in DEX"
+            )
+            assert "virtual:getComponents" in all_classes[cls_desc], (
+                f"Manifest registrar {cls_desc} missing getComponents() in DEX: {all_classes[cls_desc]}"
+            )
 
     print(
         f"VERIFIED {apk_path.name}: single window + permissions/queries + custom AuriTolk icon (#070C18) "

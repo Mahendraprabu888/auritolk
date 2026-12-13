@@ -5,7 +5,7 @@
  * Android 11+ Speech/TTS <queries>, and ML Kit Gradle dependencies onto
  * Tauri v2's generated Android project (`src-tauri/gen/android/`).
  */
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 export function applyAndroidOverlay(projectRoot = process.cwd()) {
@@ -41,6 +41,18 @@ export function applyAndroidOverlay(projectRoot = process.cwd()) {
     const adaptiveRound = join(resTarget, 'mipmap-anydpi-v26/ic_launcher_round.xml');
     if (existsSync(adaptiveLauncher)) {
       copyFileSync(adaptiveLauncher, adaptiveRound);
+    }
+    // Remove any default Tauri vector swirl drawables so Android strictly renders AuriTolk's PNG mipmap icon
+    for (const staleDrawable of [
+      'drawable/ic_launcher_foreground.xml',
+      'drawable-v24/ic_launcher_foreground.xml',
+      'drawable/ic_launcher_background.xml',
+      'drawable-v24/ic_launcher_background.xml',
+    ]) {
+      const stalePath = join(resTarget, staleDrawable);
+      if (existsSync(stalePath)) {
+        rmSync(stalePath, { force: true });
+      }
     }
     // Avoid duplicate ic_launcher_background color resource if Tauri already placed one in values/colors.xml
     const colorsXmlPath = join(resTarget, 'values/colors.xml');

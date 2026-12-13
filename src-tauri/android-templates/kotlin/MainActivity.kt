@@ -84,11 +84,21 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        MainActivitySecurity.setAntiCaptureEnabled(this, true)
-        tts = TextToSpeech(this, this)
-        languageIdentifier = LanguageIdentification.getClient()
-        pendingQuickAction = MainActivitySecurity.extractWidgetQuickAction(intent)
-        refreshDownloadedLanguagePacks()
+        try {
+            MainActivitySecurity.setAntiCaptureEnabled(this, true)
+        } catch (_: Throwable) {
+            // Non-fatal fallback
+        }
+        try {
+            tts = TextToSpeech(this, this)
+        } catch (_: Throwable) {
+            ttsReady = false
+        }
+        pendingQuickAction = try {
+            MainActivitySecurity.extractWidgetQuickAction(intent)
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     override fun onInit(status: Int) {
@@ -135,7 +145,8 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
         appWebView = webView
         webView.settings.mediaPlaybackRequiresUserGesture = false
         webView.addJavascriptInterface(AuriTolkAndroidBridge(), "__AURITOLK_ANDROID__")
-        refreshDownloadedLanguagePacks()
+        // Refresh downloaded offline packs safely after WebView attaches
+        mainHandler.postDelayed({ refreshDownloadedLanguagePacks() }, 400L)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -484,15 +495,19 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun refreshDownloadedLanguagePacks() {
-        val manager = RemoteModelManager.getInstance()
-        manager.getDownloadedModels(TranslateRemoteModel::class.java)
-            .addOnSuccessListener { models ->
-                val sorted = models.map { it.language }.distinct().sorted()
-                val arr = JSONArray()
-                sorted.forEach { arr.put(it) }
-                cachedDownloadedPacksJson = arr.toString()
-                emitJsEvent("auritolk-packs-updated", JSONObject().put("packs", arr))
-            }
+        try {
+            val manager = RemoteModelManager.getInstance()
+            manager.getDownloadedModels(TranslateRemoteModel::class.java)
+                .addOnSuccessListener { models ->
+                    val sorted = models.map { it.language }.distinct().sorted()
+                    val arr = JSONArray()
+                    sorted.forEach { arr.put(it) }
+                    cachedDownloadedPacksJson = arr.toString()
+                    emitJsEvent("auritolk-packs-updated", JSONObject().put("packs", arr))
+                }
+        } catch (_: Throwable) {
+            // Keep cached list safely if ML Kit model manager is unavailable
+        }
     }
 
     private fun executeMlKitTranslation(
@@ -532,53 +547,66 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
             return
         }
 
-        val translator = getOrCreateTranslator(srcMlKit, dstMlKit)
-        val conditions = DownloadConditions.Builder().build()
-        translator.downloadModelIfNeeded(conditions)
-            .addOnSuccessListener {
-                refreshDownloadedLanguagePacks()
-                translator.translate(text)
-                    .addOnSuccessListener { translated ->
-                        emitJsEvent(
-                            "auritolk-translate-result",
-                            JSONObject()
-                                .put("reqId", reqId)
-                                .put("detectedLang", resolvedSourceCode)
-                                .put("targetLang", targetCode)
-                                .put("translatedText", translated)
-                                .put("engine", "mlkit-on-device")
-                                .put("error", "")
-                        )
-                    }
-                    .addOnFailureListener { err ->
-                        emitJsEvent(
-                            "auritolk-translate-result",
-                            JSONObject()
-                                .put("reqId", reqId)
-                                .put("detectedLang", resolvedSourceCode)
-                                .put("targetLang", targetCode)
-                                .put("translatedText", text)
-                                .put("engine", "mlkit-error")
-                                .put("error", err.localizedMessage ?: "Translation failed.")
-                        )
-                    }
-            }
-            .addOnFailureListener { err ->
-                emitJsEvent(
-                    "auritolk-translate-result",
-                    JSONObject()
-                        .put("reqId", reqId)
-                        .put("detectedLang", resolvedSourceCode)
-                        .put("targetLang", targetCode)
-                        .put("translatedText", text)
-                        .put("engine", "mlkit-pack-needed")
-                        .put(
-                            "error",
-                            err.localizedMessage
-                                ?: "Offline language pack not yet downloaded. Download it once in Models & Privacy."
-                        )
-                )
-            }
+        try {
+            val translator = getOrCreateTranslator(srcMlKit, dstMlKit)
+            val conditions = DownloadConditions.Builder().build()
+            translator.downloadModelIfNeeded(conditions)
+                .addOnSuccessListener {
+                    refreshDownloadedLanguagePacks()
+                    translator.translate(text)
+                        .addOnSuccessListener { translated ->
+                            emitJsEvent(
+                                "auritolk-translate-result",
+                                JSONObject()
+                                    .put("reqId", reqId)
+                                    .put("detectedLang", resolvedSourceCode)
+                                    .put("targetLang", targetCode)
+                                    .put("translatedText", translated)
+                                    .put("engine", "mlkit-on-device")
+                                    .put("error", "")
+                            )
+                        }
+                        .addOnFailureListener { err ->
+                            emitJsEvent(
+                                "auritolk-translate-result",
+                                JSONObject()
+                                    .put("reqId", reqId)
+                                    .put("detectedLang", resolvedSourceCode)
+                                    .put("targetLang", targetCode)
+                                    .put("translatedText", text)
+                                    .put("engine", "mlkit-error")
+                                    .put("error", err.localizedMessage ?: "Translation failed.")
+                            )
+                        }
+                }
+                .addOnFailureListener { err ->
+                    emitJsEvent(
+                        "auritolk-translate-result",
+                        JSONObject()
+                            .put("reqId", reqId)
+                            .put("detectedLang", resolvedSourceCode)
+                            .put("targetLang", targetCode)
+                            .put("translatedText", text)
+                            .put("engine", "mlkit-pack-needed")
+                            .put(
+                                "error",
+                                err.localizedMessage
+                                    ?: "Offline language pack not yet downloaded. Download it once in Models & Privacy."
+                            )
+                    )
+                }
+        } catch (err: Throwable) {
+            emitJsEvent(
+                "auritolk-translate-result",
+                JSONObject()
+                    .put("reqId", reqId)
+                    .put("detectedLang", resolvedSourceCode)
+                    .put("targetLang", targetCode)
+                    .put("translatedText", text)
+                    .put("engine", "mlkit-error")
+                    .put("error", err.localizedMessage ?: "On-device translator unavailable.")
+            )
+        }
     }
 
     inner class AuriTolkAndroidBridge {
@@ -615,20 +643,25 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
                 return true
             }
 
-            val identifier = languageIdentifier ?: LanguageIdentification.getClient().also { languageIdentifier = it }
-            identifier.identifyLanguage(clean)
-                .addOnSuccessListener { langTag ->
-                    val detected = if (langTag.isNullOrBlank() || langTag == "und") {
-                        fallbackSourceLang.ifBlank { "en" }
-                    } else {
-                        langTag.substringBefore('-').lowercase(Locale.ROOT)
+            try {
+                val identifier = languageIdentifier ?: LanguageIdentification.getClient().also { languageIdentifier = it }
+                identifier.identifyLanguage(clean)
+                    .addOnSuccessListener { langTag ->
+                        val detected = if (langTag.isNullOrBlank() || langTag == "und") {
+                            fallbackSourceLang.ifBlank { "en" }
+                        } else {
+                            langTag.substringBefore('-').lowercase(Locale.ROOT)
+                        }
+                        executeMlKitTranslation(reqId, clean, detected, targetLang)
                     }
-                    executeMlKitTranslation(reqId, clean, detected, targetLang)
-                }
-                .addOnFailureListener {
-                    val fallback = fallbackSourceLang.ifBlank { "en" }
-                    executeMlKitTranslation(reqId, clean, fallback, targetLang)
-                }
+                    .addOnFailureListener {
+                        val fallback = fallbackSourceLang.ifBlank { "en" }
+                        executeMlKitTranslation(reqId, clean, fallback, targetLang)
+                    }
+            } catch (_: Throwable) {
+                val fallback = fallbackSourceLang.ifBlank { "en" }
+                executeMlKitTranslation(reqId, clean, fallback, targetLang)
+            }
             return true
         }
 
@@ -645,73 +678,92 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
                 "auritolk-pack-status",
                 JSONObject().put("langCode", langCode).put("status", "downloading").put("error", "")
             )
-            val model = TranslateRemoteModel.Builder(mlCode).build()
-            val conditions = DownloadConditions.Builder().build()
-            RemoteModelManager.getInstance().download(model, conditions)
-                .addOnSuccessListener {
-                    refreshDownloadedLanguagePacks()
-                    emitJsEvent(
-                        "auritolk-pack-status",
-                        JSONObject().put("langCode", langCode).put("status", "ready").put("error", "")
-                    )
-                }
-                .addOnFailureListener { err ->
-                    emitJsEvent(
-                        "auritolk-pack-status",
-                        JSONObject()
-                            .put("langCode", langCode)
-                            .put("status", "error")
-                            .put("error", err.localizedMessage ?: "Failed to download offline pack.")
-                    )
-                }
-            return true
+            return try {
+                val model = TranslateRemoteModel.Builder(mlCode).build()
+                val conditions = DownloadConditions.Builder().build()
+                RemoteModelManager.getInstance().download(model, conditions)
+                    .addOnSuccessListener {
+                        refreshDownloadedLanguagePacks()
+                        emitJsEvent(
+                            "auritolk-pack-status",
+                            JSONObject().put("langCode", langCode).put("status", "ready").put("error", "")
+                        )
+                    }
+                    .addOnFailureListener { err ->
+                        emitJsEvent(
+                            "auritolk-pack-status",
+                            JSONObject()
+                                .put("langCode", langCode)
+                                .put("status", "error")
+                                .put("error", err.localizedMessage ?: "Failed to download offline pack.")
+                        )
+                    }
+                true
+            } catch (err: Throwable) {
+                emitJsEvent(
+                    "auritolk-pack-status",
+                    JSONObject()
+                        .put("langCode", langCode)
+                        .put("status", "error")
+                        .put("error", err.localizedMessage ?: "Offline pack manager unavailable.")
+                )
+                false
+            }
         }
 
         @JavascriptInterface
         fun deleteLanguagePack(langCode: String): Boolean {
             val mlCode = normalizeToMlKitLang(langCode) ?: return false
-            val model = TranslateRemoteModel.Builder(mlCode).build()
-            RemoteModelManager.getInstance().deleteDownloadedModel(model)
-                .addOnSuccessListener {
-                    refreshDownloadedLanguagePacks()
-                    emitJsEvent(
-                        "auritolk-pack-status",
-                        JSONObject().put("langCode", langCode).put("status", "deleted").put("error", "")
-                    )
-                }
-                .addOnFailureListener { err ->
-                    emitJsEvent(
-                        "auritolk-pack-status",
-                        JSONObject()
-                            .put("langCode", langCode)
-                            .put("status", "error")
-                            .put("error", err.localizedMessage ?: "Failed to delete offline pack.")
-                    )
-                }
-            return true
+            return try {
+                val model = TranslateRemoteModel.Builder(mlCode).build()
+                RemoteModelManager.getInstance().deleteDownloadedModel(model)
+                    .addOnSuccessListener {
+                        refreshDownloadedLanguagePacks()
+                        emitJsEvent(
+                            "auritolk-pack-status",
+                            JSONObject().put("langCode", langCode).put("status", "deleted").put("error", "")
+                        )
+                    }
+                    .addOnFailureListener { err ->
+                        emitJsEvent(
+                            "auritolk-pack-status",
+                            JSONObject()
+                                .put("langCode", langCode)
+                                .put("status", "error")
+                                .put("error", err.localizedMessage ?: "Failed to delete offline pack.")
+                        )
+                    }
+                true
+            } catch (_: Throwable) {
+                false
+            }
         }
 
         @JavascriptInterface
         fun wipeLanguagePacks(): Boolean {
-            val manager = RemoteModelManager.getInstance()
-            manager.getDownloadedModels(TranslateRemoteModel::class.java)
-                .addOnSuccessListener { models ->
-                    if (models.isEmpty()) {
-                        cachedDownloadedPacksJson = "[]"
-                        emitJsEvent("auritolk-packs-updated", JSONObject().put("packs", JSONArray()))
-                        return@addOnSuccessListener
-                    }
-                    var remaining = models.size
-                    models.forEach { model ->
-                        manager.deleteDownloadedModel(model).addOnCompleteListener {
-                            remaining -= 1
-                            if (remaining <= 0) {
-                                refreshDownloadedLanguagePacks()
+            return try {
+                val manager = RemoteModelManager.getInstance()
+                manager.getDownloadedModels(TranslateRemoteModel::class.java)
+                    .addOnSuccessListener { models ->
+                        if (models.isEmpty()) {
+                            cachedDownloadedPacksJson = "[]"
+                            emitJsEvent("auritolk-packs-updated", JSONObject().put("packs", JSONArray()))
+                            return@addOnSuccessListener
+                        }
+                        var remaining = models.size
+                        models.forEach { model ->
+                            manager.deleteDownloadedModel(model).addOnCompleteListener {
+                                remaining -= 1
+                                if (remaining <= 0) {
+                                    refreshDownloadedLanguagePacks()
+                                }
                             }
                         }
                     }
-                }
-            return true
+                true
+            } catch (_: Throwable) {
+                false
+            }
         }
 
         @JavascriptInterface

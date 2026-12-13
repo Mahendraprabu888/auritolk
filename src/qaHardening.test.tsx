@@ -560,6 +560,12 @@ describe('Cross-Platform QA Hardening Suite', () => {
       expect(finalGradle.match(/com\.google\.mlkit:language-id:17\.0\.6/g)?.length).toBe(1);
       expect(finalGradle.match(/com\.google\.mlkit:translate:17\.0\.3/g)?.length).toBe(1);
 
+      const finalProguard = readFileSync(join(androidApp, 'proguard-rules.pro'), 'utf8');
+      expect(finalProguard).toContain('com.google.firebase.components.ComponentRegistrar');
+      expect(finalProguard).toContain('public <init>();');
+      expect(finalProguard).toContain('-keep class com.google.mlkit.** { *; }');
+      expect(finalProguard.match(/com\.google\.firebase\.components\.ComponentRegistrar/g)?.length).toBe(2);
+
       // Custom AuriTolk launcher icons overlaid cleanly & duplicate color stripped from colors.xml
       expect(existsSync(join(androidMain, 'res/mipmap-xxxhdpi/ic_launcher_foreground.png'))).toBe(true);
       expect(existsSync(join(androidMain, 'res/mipmap-anydpi-v26/ic_launcher_round.xml'))).toBe(true);

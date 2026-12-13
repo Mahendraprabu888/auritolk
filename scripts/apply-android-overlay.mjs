@@ -92,6 +92,24 @@ export function applyAndroidOverlay(projectRoot = process.cwd()) {
     }
   }
 
+  // Merge AuriTolk R8/ProGuard keep rules so AGP 8+ R8 Full Mode never strips ML Kit ComponentRegistrars
+  const templateProguardPath = join(templatesDir, 'proguard-rules.pro');
+  const appProguardPath = join(androidAppDir, 'proguard-rules.pro');
+  let proguardUpdated = false;
+  if (existsSync(templateProguardPath)) {
+    const customRules = readFileSync(templateProguardPath, 'utf8').trim();
+    const existingRules = existsSync(appProguardPath)
+      ? readFileSync(appProguardPath, 'utf8')
+      : '';
+    if (!existingRules.includes('com.google.firebase.components.ComponentRegistrar')) {
+      const merged = existingRules.trim()
+        ? `${existingRules.trimEnd()}\n\n${customRules}\n`
+        : `${customRules}\n`;
+      writeFileSync(appProguardPath, merged, 'utf8');
+      proguardUpdated = true;
+    }
+  }
+
   const manifestPath = join(androidMainDir, 'AndroidManifest.xml');
   if (existsSync(manifestPath)) {
     let manifest = readFileSync(manifestPath, 'utf8');
@@ -184,6 +202,7 @@ export function applyAndroidOverlay(projectRoot = process.cwd()) {
     resTarget,
     iconsOverlaid,
     gradleUpdated,
+    proguardUpdated,
     manifestUpdated: existsSync(manifestPath),
   };
 }

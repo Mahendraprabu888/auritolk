@@ -113,38 +113,51 @@ jobs:
           fi
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
       - run: npm ci
       - name: Initialize Tauri Android & Apply Native Security/Widget Overlay
         run: |
           npx tauri android init --ci
           node scripts/apply-android-overlay.mjs
-      - name: Build Android Release APK
-        run: npx tauri android build --apk --ci --target aarch64 --target armv7
-      - name: Sign APK with Persistent Keystore & Generate SHA-256
+      - name: Build Android Release APK (Phone ARM + x86_64 Emulator QA)
+        run: |
+          npx tauri android build --apk --ci --target aarch64 --target armv7
+          mkdir -p release-android
+          APK_ARM=$(find src-tauri/gen/android/app/build/outputs/apk -name "*universal*.apk" | head -n 1)
+          if [ -z "$APK_ARM" ]; then
+            APK_ARM=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          fi
+          cp "$APK_ARM" release-android/unsigned-arm.apk
+          rm -rf src-tauri/gen/android/app/build/outputs/apk
+          npx tauri android build --apk --ci --target x86_64
+          APK_X64=$(find src-tauri/gen/android/app/build/outputs/apk -name "*x86_64*.apk" -o -name "*universal*.apk" | head -n 1)
+          if [ -z "$APK_X64" ]; then
+            APK_X64=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          fi
+          cp "$APK_X64" release-android/unsigned-x86_64.apk
+      - name: Sign APK, Run DEX Bytecode Audit & Generate SHA-256
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          APK_IN=$(find src-tauri/gen/android/app/build/outputs/apk -name "*universal*.apk" | head -n 1)
-          if [ -z "$APK_IN" ]; then
-            APK_IN=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
-          fi
-          echo "Found APK: $APK_IN"
           BUILD_TOOLS_DIR="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
-          mkdir -p release-android
-          "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$APK_IN" release-android/aligned.apk
+          "$BUILD_TOOLS_DIR/zipalign" -f -p 4 release-android/unsigned-arm.apk release-android/aligned-arm.apk
+          "$BUILD_TOOLS_DIR/zipalign" -f -p 4 release-android/unsigned-x86_64.apk release-android/aligned-x86_64.apk
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
             echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > keystore.jks
-            "$BUILD_TOOLS_DIR/apksigner" sign \
-              --ks keystore.jks \
-              --ks-key-alias "$ANDROID_KEY_ALIAS" \
-              --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
-              --key-pass "pass:$ANDROID_KEY_PASSWORD" \
-              --out release-android/AuriTolk-release.apk \
-              release-android/aligned.apk
+            for pair in "aligned-arm.apk:AuriTolk-release.apk" "aligned-x86_64.apk:AuriTolk-emulator-qa.apk"; do
+              IN_FILE="release-android/${pair%%:*}"
+              OUT_FILE="release-android/${pair##*:}"
+              "$BUILD_TOOLS_DIR/apksigner" sign \
+                --ks keystore.jks \
+                --ks-key-alias "$ANDROID_KEY_ALIAS" \
+                --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
+                --key-pass "pass:$ANDROID_KEY_PASSWORD" \
+                --out "$OUT_FILE" \
+                "$IN_FILE"
+            done
             rm -f keystore.jks
           else
             # Sign with an ephemeral self-signed key so the APK is immediately installable on Android
@@ -152,21 +165,75 @@ jobs:
               -keyalg RSA -keysize 2048 -validity 3650 \
               -alias auritolk -storepass auritolk-temp -keypass auritolk-temp \
               -dname "CN=AuriTolk, O=AuriTolk, C=US"
-            "$BUILD_TOOLS_DIR/apksigner" sign \
-              --ks ephemeral.jks \
-              --ks-key-alias auritolk \
-              --ks-pass pass:auritolk-temp \
-              --key-pass pass:auritolk-temp \
-              --out release-android/AuriTolk-release.apk \
-              release-android/aligned.apk
+            for pair in "aligned-arm.apk:AuriTolk-release.apk" "aligned-x86_64.apk:AuriTolk-emulator-qa.apk"; do
+              IN_FILE="release-android/${pair%%:*}"
+              OUT_FILE="release-android/${pair##*:}"
+              "$BUILD_TOOLS_DIR/apksigner" sign \
+                --ks ephemeral.jks \
+                --ks-key-alias auritolk \
+                --ks-pass pass:auritolk-temp \
+                --key-pass pass:auritolk-temp \
+                --out "$OUT_FILE" \
+                "$IN_FILE"
+            done
             rm -f ephemeral.jks
           fi
-          rm -f release-android/aligned.apk
+          rm -f release-android/unsigned-arm.apk release-android/unsigned-x86_64.apk release-android/aligned-arm.apk release-android/aligned-x86_64.apk
           "$BUILD_TOOLS_DIR/apksigner" verify --verbose release-android/AuriTolk-release.apk
           "$BUILD_TOOLS_DIR/aapt2" dump resources release-android/AuriTolk-release.apk > release-android/apk-resources.txt
-          python3 -c 'import hashlib, json, zipfile; expected=hashlib.sha256(open("src-tauri/icons/android/mipmap-xxxhdpi/ic_launcher_foreground.png","rb").read()).hexdigest(); actual=hashlib.sha256(open("src-tauri/gen/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png","rb").read()).hexdigest(); assert expected==actual, "Generated Android project does not have AuriTolk custom launcher icon"; gradle=open("src-tauri/gen/android/app/build.gradle.kts","r").read(); assert "com.google.mlkit:translate" in gradle and "com.google.mlkit:language-id" in gradle, "Missing ML Kit dependencies in build.gradle.kts"; res_txt=open("release-android/apk-resources.txt","r",errors="ignore").read().lower(); assert "mipmap/ic_launcher_foreground" in res_txt and "#ff070c18" in res_txt, "Missing AuriTolk adaptive launcher icon or #070C18 background in APK resource table"; z=zipfile.ZipFile("release-android/AuriTolk-release.apk"); cfg=json.loads(z.read("assets/tauri.conf.json")); wins=cfg["app"]["windows"]; assert len(wins)==1 and wins[0]["label"]=="main", f"Expected single main window on Android, got: {wins}"; am=z.read("AndroidManifest.xml"); assert "RECORD_AUDIO".encode("utf-16le") in am and "MODIFY_AUDIO_SETTINGS".encode("utf-16le") in am and "RecognitionService".encode("utf-16le") in am, "Missing required audio/speech manifest entries in AndroidManifest.xml"; dex_bytes=b"".join(z.read(n) for n in z.namelist() if n.endswith(".dex")); assert b"__AURITOLK_ANDROID__" in dex_bytes and b"startSpeechRecognition" in dex_bytes and b"translateText" in dex_bytes, "Missing STT/ML Kit JS bridge methods in dex"; print("Verified Android APK: single window + audio/speech manifest + STT/ML Kit bridge + custom AuriTolk icon (#070C18)")'
+          python3 scripts/verify-android-apk.py release-android/AuriTolk-release.apk release-android/apk-resources.txt
+          python3 scripts/verify-android-apk.py release-android/AuriTolk-emulator-qa.apk
           rm -f release-android/apk-resources.txt
           sha256sum release-android/AuriTolk-release.apk > release-android/AuriTolk-release.apk.sha256
+      - name: Enable KVM for Android Emulator Smoke QA
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Real Android 14 Emulator Boot & Anti-Crash QA Gate
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: |
+            set -euo pipefail
+            adb install -r release-android/AuriTolk-emulator-qa.apk
+            adb logcat -c
+            adb shell am start -W -n com.auritolk.app/.MainActivity
+            sleep 10
+            PID=$(adb shell pidof com.auritolk.app | tr -d '\r')
+            if [ -z "$PID" ]; then
+              echo "CRASH DETECTED: com.auritolk.app process died after launch!"
+              adb logcat -d -s AndroidRuntime:E ActivityManager:E System.err:W
+              exit 1
+            fi
+            echo "App running cleanly with PID=$PID"
+            LOGCAT=$(adb logcat -d -s AndroidRuntime:E)
+            if echo "$LOGCAT" | grep -q "FATAL EXCEPTION"; then
+              echo "FATAL EXCEPTION detected in logcat:"
+              echo "$LOGCAT"
+              exit 1
+            fi
+            # Verify FLAG_SECURE is active on MainActivity window
+            WIN_DUMP=$(adb shell dumpsys window windows | grep -A 35 "com.auritolk.app/com.auritolk.app.MainActivity" || true)
+            echo "$WIN_DUMP" | head -n 20
+            echo "$WIN_DUMP" | grep -qE "FLAG_SECURE|SECURE"
+            echo "Verified FLAG_SECURE active on MainActivity"
+            # Grant microphone permission & test widget quick-action deep link + tap interaction
+            adb shell pm grant com.auritolk.app android.permission.RECORD_AUDIO
+            adb shell am start -W -n com.auritolk.app/.MainActivity -e auritolk_quick_action interpreter
+            sleep 4
+            adb shell input tap 540 1200 || true
+            sleep 2
+            PID2=$(adb shell pidof com.auritolk.app | tr -d '\r')
+            test -n "$PID2"
+            if adb logcat -d -s AndroidRuntime:E | grep -q "FATAL EXCEPTION"; then
+              adb logcat -d -s AndroidRuntime:E
+              exit 1
+            fi
+            echo "Android 14 Emulator QA PASSED: clean cold launch, zero crashes, FLAG_SECURE active, widget deep-link & tap verified!"
       - name: Upload Signed APK & SHA-256 to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

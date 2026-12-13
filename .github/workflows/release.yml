@@ -197,43 +197,7 @@ jobs:
           target: google_apis
           arch: x86_64
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
-          script: |
-            set -euo pipefail
-            adb install -r release-android/AuriTolk-emulator-qa.apk
-            adb logcat -c
-            adb shell am start -W -n com.auritolk.app/.MainActivity
-            sleep 10
-            PID=$(adb shell pidof com.auritolk.app | tr -d '\r')
-            if [ -z "$PID" ]; then
-              echo "CRASH DETECTED: com.auritolk.app process died after launch!"
-              adb logcat -d -s AndroidRuntime:E ActivityManager:E System.err:W
-              exit 1
-            fi
-            echo "App running cleanly with PID=$PID"
-            LOGCAT=$(adb logcat -d -s AndroidRuntime:E)
-            if echo "$LOGCAT" | grep -q "FATAL EXCEPTION"; then
-              echo "FATAL EXCEPTION detected in logcat:"
-              echo "$LOGCAT"
-              exit 1
-            fi
-            # Verify FLAG_SECURE is active on MainActivity window
-            WIN_DUMP=$(adb shell dumpsys window windows | grep -A 35 "com.auritolk.app/com.auritolk.app.MainActivity" || true)
-            echo "$WIN_DUMP" | head -n 20
-            echo "$WIN_DUMP" | grep -qE "FLAG_SECURE|SECURE"
-            echo "Verified FLAG_SECURE active on MainActivity"
-            # Grant microphone permission & test widget quick-action deep link + tap interaction
-            adb shell pm grant com.auritolk.app android.permission.RECORD_AUDIO
-            adb shell am start -W -n com.auritolk.app/.MainActivity -e auritolk_quick_action interpreter
-            sleep 4
-            adb shell input tap 540 1200 || true
-            sleep 2
-            PID2=$(adb shell pidof com.auritolk.app | tr -d '\r')
-            test -n "$PID2"
-            if adb logcat -d -s AndroidRuntime:E | grep -q "FATAL EXCEPTION"; then
-              adb logcat -d -s AndroidRuntime:E
-              exit 1
-            fi
-            echo "Android 14 Emulator QA PASSED: clean cold launch, zero crashes, FLAG_SECURE active, widget deep-link & tap verified!"
+          script: bash scripts/android-emulator-qa.sh release-android/AuriTolk-emulator-qa.apk
       - name: Upload Signed APK & SHA-256 to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

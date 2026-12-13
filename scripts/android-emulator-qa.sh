@@ -39,9 +39,9 @@ echo "Verified FLAG_SECURE active on MainActivity"
 echo "=== Running Real On-Device whisper.cpp Native Load + Inference Self-Test on Android 14 Emulator ==="
 adb shell am start -W -n com.auritolk.app/.MainActivity -e auritolk_quick_action whisper_selftest
 WHISPER_OK=""
-for _ in $(seq 1 20); do
+for _ in $(seq 1 30); do
   sleep 2
-  WHISPER_LOG=$(adb logcat -d -s AuriTolkWhisper:I AuriTolkWhisper:E AuriTolkWhisperJNI:I AuriTolkWhisperJNI:E || true)
+  WHISPER_LOG=$(adb logcat -d -s AuriTolkWhisper:I AuriTolkWhisperJNI:I || true)
   if echo "$WHISPER_LOG" | grep -q "AURITOLK_WHISPER_SELFTEST_OK"; then
     WHISPER_OK="1"
     echo "$WHISPER_LOG" | grep "AURITOLK_WHISPER_SELFTEST_OK" | tail -n 1

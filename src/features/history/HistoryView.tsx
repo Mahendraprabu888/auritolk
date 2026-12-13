@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Bookmark,
   Copy,
@@ -9,6 +9,7 @@ import {
   Share2,
   Trash2,
 } from 'lucide-react';
+import { getAndroidNativeBridge } from '../../adapters/web-pwa/antiEchoTts';
 import { getLanguageByCode } from '../../core/languages';
 import type { ExportFormat, MeetingSession, PrivacySettings } from '../../core/types';
 import {
@@ -65,12 +66,25 @@ export function HistoryView({
     });
   }, [meetings, query, pinnedOnly]);
 
-  const activeSession = useMemo(() => {
+  useEffect(() => {
     if (autoSelectLatestTrigger > 0 && meetings[0]) {
-      return meetings.find((m) => m.id === selectedId) ?? meetings[0];
+      setSelectedId(meetings[0].id);
     }
+  }, [autoSelectLatestTrigger, meetings]);
+
+  const activeSession = useMemo(() => {
     return filtered.find((m) => m.id === selectedId) ?? filtered[0] ?? null;
-  }, [filtered, meetings, selectedId, autoSelectLatestTrigger]);
+  }, [filtered, selectedId]);
+
+  const handlePrintPdf = () => {
+    const jobTitle = activeSession ? `AuriTolk - ${activeSession.title}` : 'AuriTolk Summary';
+    const handled = getAndroidNativeBridge()?.printCurrentPage?.(jobTitle);
+    if (handled) {
+      setFeedback('Opened native Android Print / Save as Unicode PDF dialog.');
+      return;
+    }
+    window.print();
+  };
 
   const handleExport = async (format: ExportFormat, preferShare: boolean) => {
     if (!activeSession) return;
@@ -313,7 +327,7 @@ export function HistoryView({
                     <button
                       type="button"
                       className="btn btn-sm"
-                      onClick={() => window.print()}
+                      onClick={handlePrintPdf}
                     >
                       <Printer size={13} /> Print Unicode PDF
                     </button>

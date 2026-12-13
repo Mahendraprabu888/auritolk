@@ -68,18 +68,20 @@ function getWebSpeechRecognitionCtor(): BrowserSpeechRecognitionCtor | null {
   return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
 }
 
+let sttSessionCounter = 0;
+
 /**
- * Cross-platform live speech capture controller:
+ * Cross-platform live speech capture controller with monotonic sessionId isolation:
  * - Android native APK: uses Kotlin Android SpeechRecognizer via `__AURITOLK_ANDROID__`
- *   (single conflict-free mic stream providing live RMS bar + partial & final transcripts).
- * - macOS / Windows / iPhone Safari PWA: uses Web Speech API + LiveAudioMonitor RMS bar
- *   with automatic Anti-Echo gating and continuous auto-restart.
+ *   with strict sessionId filtering so stale stop/error events can never kill a new session.
+ * - macOS / Windows / iPhone Safari PWA: uses Web Speech API + LiveAudioMonitor RMS bar.
  * - Fallback: LiveAudioMonitor audio-only level bar with an honest notice.
  */
 export class LiveSpeechController {
   private active = false;
   private engine: SpeechEngineKind = 'audio-only';
   private continuous = false;
+  private currentSessionId = '';
   private webRec: BrowserSpeechRecognition | null = null;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private audioMonitor: LiveAudioMonitor | null = null;
@@ -101,7 +103,17 @@ export class LiveSpeechController {
     options: LiveSpeechStartOptions,
     callbacks: LiveSpeechCallbacks,
   ): Promise<LiveSpeechStartResult> {
-    this.stop();
+    // Only teardown an existing active session silently during handoff so the old
+    // onStateChange('idle') callback never clobbers the newly started side/session.
+    if (this.active) {
+      this.stop(true);
+    } else {
+      this.cleanupListenersOnly();
+    }
+
+    sttSessionCounter += 1;
+    const sessionId = `stt-${Date.now()}-${sttSessionCounter}`;
+    this.currentSessionId = sessionId;
     this.callbacks = callbacks;
     this.continuous = options.continuous;
     this.lastLangBcp47 =
@@ -111,8 +123,9 @@ export class LiveSpeechController {
     if (androidBridge?.startSpeechRecognition) {
       this.engine = 'android-native';
       this.active = true;
-      this.attachAndroidListeners(options.antiEchoGate);
+      this.attachAndroidListeners(sessionId, options.antiEchoGate);
       const started = androidBridge.startSpeechRecognition(
+        sessionId,
         this.lastLangBcp47,
         options.continuous,
         options.preferOffline ?? true,
@@ -121,7 +134,7 @@ export class LiveSpeechController {
         callbacks.onStateChange?.('listening');
         return { ok: true, engine: 'android-native' };
       }
-      this.stop();
+      this.stop(true);
     }
 
     const WebSpeechCtor = getWebSpeechRecognitionCtor();
@@ -129,7 +142,6 @@ export class LiveSpeechController {
       this.engine = 'web-speech';
       this.active = true;
 
-      // Run RMS meter alongside Web Speech API if mic access is available
       this.audioMonitor = new LiveAudioMonitor();
       void this.audioMonitor.startMicMonitor((lvl) => {
         if (options.antiEchoGate?.isMicMuted()) {
@@ -159,10 +171,9 @@ export class LiveSpeechController {
       if (started) {
         return { ok: true, engine: 'web-speech' };
       }
-      this.stop();
+      this.stop(true);
     }
 
-    // Fallback: LiveAudioMonitor-only level check (e.g., browser without SpeechRecognition)
     this.engine = 'audio-only';
     this.audioMonitor = new LiveAudioMonitor();
     const res = await this.audioMonitor.startMicMonitor((lvl) => {
@@ -185,31 +196,46 @@ export class LiveSpeechController {
     };
   }
 
-  private attachAndroidListeners(antiEchoGate?: AntiEchoGate): void {
+  private matchesSession(detail: { sessionId?: string } | null | undefined, expected: string): boolean {
+    // Accept events with matching sessionId (or events without sessionId in legacy/unit mocks)
+    if (!detail?.sessionId) return true;
+    return detail.sessionId === expected;
+  }
+
+  private attachAndroidListeners(sessionId: string, antiEchoGate?: AntiEchoGate): void {
     const onPartial = (ev: Event) => {
-      if (!this.active || antiEchoGate?.isMicMuted()) return;
-      const detail = (ev as CustomEvent<{ text?: string }>).detail;
+      const detail = (ev as CustomEvent<{ sessionId?: string; text?: string }>).detail;
+      if (!this.active || this.currentSessionId !== sessionId || !this.matchesSession(detail, sessionId)) {
+        return;
+      }
+      if (antiEchoGate?.isMicMuted()) return;
       if (detail?.text) {
         this.callbacks?.onPartial?.(detail.text);
       }
     };
     const onFinal = (ev: Event) => {
-      if (!this.active) return;
-      const detail = (ev as CustomEvent<{ text?: string }>).detail;
+      const detail = (ev as CustomEvent<{ sessionId?: string; text?: string }>).detail;
+      if (!this.active || this.currentSessionId !== sessionId || !this.matchesSession(detail, sessionId)) {
+        return;
+      }
       this.callbacks?.onPartial?.('');
       if (detail?.text) {
         this.callbacks?.onFinal(detail.text);
       }
     };
     const onRms = (ev: Event) => {
-      if (!this.active) return;
-      const detail = (ev as CustomEvent<{ level?: number }>).detail;
+      const detail = (ev as CustomEvent<{ sessionId?: string; level?: number }>).detail;
+      if (!this.active || this.currentSessionId !== sessionId || !this.matchesSession(detail, sessionId)) {
+        return;
+      }
       const lvl = antiEchoGate?.isMicMuted() ? 0 : Number(detail?.level ?? 0);
       this.callbacks?.onLevel?.(Number.isFinite(lvl) ? Math.min(1, Math.max(0, lvl)) : 0);
     };
     const onError = (ev: Event) => {
-      if (!this.active) return;
-      const detail = (ev as CustomEvent<{ code?: string; message?: string }>).detail;
+      const detail = (ev as CustomEvent<{ sessionId?: string; code?: string; message?: string }>).detail;
+      if (!this.active || this.currentSessionId !== sessionId || !this.matchesSession(detail, sessionId)) {
+        return;
+      }
       this.callbacks?.onPartial?.('');
       this.callbacks?.onLevel?.(0);
       this.callbacks?.onError?.(
@@ -218,7 +244,10 @@ export class LiveSpeechController {
       );
     };
     const onState = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ state?: string }>).detail;
+      const detail = (ev as CustomEvent<{ sessionId?: string; state?: string }>).detail;
+      if (this.currentSessionId !== sessionId || !this.matchesSession(detail, sessionId)) {
+        return;
+      }
       if (detail?.state === 'idle') {
         this.active = false;
         this.callbacks?.onLevel?.(0);
@@ -328,8 +357,20 @@ export class LiveSpeechController {
     }, delayMs);
   }
 
-  stop(): void {
+  private cleanupListenersOnly(): void {
+    for (const cleanup of this.androidCleanups) {
+      cleanup();
+    }
+    this.androidCleanups = [];
+    if (this.antiEchoUnsub) {
+      this.antiEchoUnsub();
+      this.antiEchoUnsub = null;
+    }
+  }
+
+  stop(silent = false): void {
     const wasActive = this.active;
+    const stoppedSessionId = this.currentSessionId;
     this.active = false;
     this.pausedForAntiEcho = false;
 
@@ -338,18 +379,10 @@ export class LiveSpeechController {
       this.restartTimer = null;
     }
 
-    if (this.engine === 'android-native') {
-      getAndroidNativeBridge()?.stopSpeechRecognition?.();
+    if (wasActive && this.engine === 'android-native') {
+      getAndroidNativeBridge()?.stopSpeechRecognition?.(stoppedSessionId);
     }
-    for (const cleanup of this.androidCleanups) {
-      cleanup();
-    }
-    this.androidCleanups = [];
-
-    if (this.antiEchoUnsub) {
-      this.antiEchoUnsub();
-      this.antiEchoUnsub = null;
-    }
+    this.cleanupListenersOnly();
 
     if (this.webRec) {
       try {
@@ -368,7 +401,7 @@ export class LiveSpeechController {
       this.audioMonitor = null;
     }
 
-    if (wasActive) {
+    if (wasActive && !silent) {
       this.callbacks?.onPartial?.('');
       this.callbacks?.onLevel?.(0);
       this.callbacks?.onStateChange?.('idle');

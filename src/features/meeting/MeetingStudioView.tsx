@@ -606,6 +606,16 @@ export function MeetingStudioView({
           </div>
         </div>
 
+        {status === 'live' && !antiEchoMuted && (
+          <div className="status-banner ok" aria-live="polite">
+            <Mic size={14} style={{ flexShrink: 0 }} />
+            <span>
+              {interimText
+                ? `Hearing live: "${interimText}..."`
+                : 'Listening live — speak clearly into your microphone or earbuds...'}
+            </span>
+          </div>
+        )}
         {antiEchoMuted && (
           <div className="status-banner warn">
             <Shield size={14} /> Anti-Echo Gate Active: Mic muted while speaking translated audio
@@ -730,6 +740,12 @@ export function MeetingStudioView({
                 placeholder="Original spoken phrase..."
                 value={draftOriginal}
                 onChange={(e) => setDraftOriginal(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && draftOriginal.trim()) {
+                    e.preventDefault();
+                    void addCustomUtterance();
+                  }
+                }}
               />
               <input
                 type="text"
@@ -738,6 +754,12 @@ export function MeetingStudioView({
                 placeholder="Translated phrase (auto if blank)..."
                 value={draftTranslated}
                 onChange={(e) => setDraftTranslated(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && draftOriginal.trim()) {
+                    e.preventDefault();
+                    void addCustomUtterance();
+                  }
+                }}
               />
               <button
                 type="button"

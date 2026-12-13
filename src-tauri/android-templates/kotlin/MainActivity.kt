@@ -1,12 +1,15 @@
 package com.auritolk.app
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.print.PrintAttributes
+import android.print.PrintManager
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -38,17 +41,32 @@ import java.util.concurrent.ConcurrentHashMap
  * - Preserves wry's native RustWebChromeClient (RECORD_AUDIO + MODIFY_AUDIO_SETTINGS).
  * - Activates FLAG_SECURE anti-capture protection on startup.
  * - Exposes a strictly scoped JS bridge (`window.__AURITOLK_ANDROID__`) for:
- *   1) $0 on-device Android SpeechRecognizer (live partial + final transcripts + RMS level)
+ *   1) $0 Android SpeechRecognizer with sessionId isolation & 4-tier OEM compatibility fallback
  *   2) $0 standalone Google ML Kit on-device Language ID + 59-language offline Translation
  *   3) 100% offline Android TextToSpeech with exact UtteranceProgressListener Anti-Echo gating
  *   4) Non-breaking FileProvider Native Share Sheet (.docx/.pdf/.csv/.md/.txt/.srt/.vtt)
- *   5) Android 13+ concealed clipboard (`EXTRA_IS_SENSITIVE`) & live FLAG_SECURE toggle
- *   6) Android Home Screen Widget quick-launch intent routing
+ *   5) Native Android PrintManager PDF export, concealed clipboard, live FLAG_SECURE toggle & Widget routing
  */
 class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
     companion object {
         private const val REQ_RECORD_AUDIO = 4401
+        // Recognizer compatibility tiers:
+        // 0 = API 31+ strict on-device recognizer + EXTRA_PREFER_OFFLINE + requested language
+        // 1 = Standard device recognizer + EXTRA_PREFER_OFFLINE + requested language
+        // 2 = Standard device recognizer without EXTRA_PREFER_OFFLINE + requested language
+        // 3 = Standard device recognizer without EXTRA_PREFER_OFFLINE and without EXTRA_LANGUAGE (OEM default)
+        private const val TIER_STRICT_ON_DEVICE = 0
+        private const val TIER_STANDARD_PREFER_OFFLINE = 1
+        private const val TIER_STANDARD_COMPAT = 2
+        private const val TIER_STANDARD_DEFAULT_LOCALE = 3
     }
+
+    private data class PendingSttRequest(
+        val sessionId: String,
+        val langBcp47: String,
+        val continuous: Boolean,
+        val preferOffline: Boolean
+    )
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var appWebView: WebView? = null
@@ -64,14 +82,18 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
     @Volatile
     private var sttActive: Boolean = false
     @Volatile
+    private var activeSttSessionId: String = ""
+    @Volatile
     private var sttContinuous: Boolean = false
     @Volatile
     private var sttLangBcp47: String = ""
     @Volatile
     private var sttPreferOffline: Boolean = true
     @Volatile
-    private var fallbackToStandardRecognizer: Boolean = false
-    private var pendingSttStart: Triple<String, Boolean, Boolean>? = null
+    private var sttFallbackTier: Int = TIER_STRICT_ON_DEVICE
+    @Volatile
+    private var rememberedMinTier: Int = TIER_STRICT_ON_DEVICE
+    private var pendingSttRequest: PendingSttRequest? = null
     private var pendingRestartRunnable: Runnable? = null
     private var lastRmsEmitMs: Long = 0L
 
@@ -134,7 +156,7 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
             mainHandler.postDelayed({
                 ttsSpeaking = false
                 if (sttActive && sttContinuous) {
-                    beginListeningInternal()
+                    beginListeningInternal(activeSttSessionId)
                 }
             }, 220L)
         }
@@ -145,7 +167,6 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
         appWebView = webView
         webView.settings.mediaPlaybackRequiresUserGesture = false
         webView.addJavascriptInterface(AuriTolkAndroidBridge(), "__AURITOLK_ANDROID__")
-        // Refresh downloaded offline packs safely after WebView attaches
         mainHandler.postDelayed({ refreshDownloadedLanguagePacks() }, 400L)
     }
 
@@ -171,14 +192,17 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_RECORD_AUDIO) {
             val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
-            val pending = pendingSttStart
-            pendingSttStart = null
+            val pending = pendingSttRequest
+            pendingSttRequest = null
             if (granted && pending != null) {
-                startSpeechOnMainThread(pending.first, pending.second, pending.third)
-            } else if (!granted) {
-                sttActive = false
-                emitJsEvent(
+                startSpeechOnMainThread(pending.sessionId, pending.langBcp47, pending.continuous, pending.preferOffline)
+            } else if (!granted && pending != null) {
+                if (pending.sessionId == activeSttSessionId) {
+                    sttActive = false
+                }
+                emitSttEvent(
                     "auritolk-stt-error",
+                    pending.sessionId,
                     JSONObject()
                         .put("code", "permission-denied")
                         .put("message", "Microphone permission denied. Allow Microphone in Android App Settings.")
@@ -188,18 +212,22 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
-        stopSpeechOnMainThread()
+        stopSpeechOnMainThread(null)
         ttsSafetyReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
         tts?.stop()
         tts?.shutdown()
         tts = null
         ttsReady = false
-        languageIdentifier?.close()
+        try {
+            languageIdentifier?.close()
+        } catch (_: Throwable) {
+            // Ignore
+        }
         languageIdentifier = null
         translators.values.forEach { translator ->
             try {
                 translator.close()
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 // Ignore cleanup errors
             }
         }
@@ -229,9 +257,20 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun startSpeechOnMainThread(langBcp47: String, continuous: Boolean, preferOffline: Boolean) {
+    private fun emitSttEvent(eventName: String, sessionId: String, payload: JSONObject) {
+        payload.put("sessionId", sessionId)
+        emitJsEvent(eventName, payload)
+    }
+
+    private fun startSpeechOnMainThread(
+        sessionId: String,
+        langBcp47: String,
+        continuous: Boolean,
+        preferOffline: Boolean
+    ) {
+        activeSttSessionId = sessionId
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            pendingSttStart = Triple(langBcp47, continuous, preferOffline)
+            pendingSttRequest = PendingSttRequest(sessionId, langBcp47, continuous, preferOffline)
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO)
             return
         }
@@ -240,20 +279,33 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
         sttContinuous = continuous
         sttPreferOffline = preferOffline
         sttActive = true
-        fallbackToStandardRecognizer = false
+        // Start from the lowest tier known to work cleanly on this OEM device
+        sttFallbackTier = if (preferOffline) rememberedMinTier else maxOf(rememberedMinTier, TIER_STANDARD_COMPAT)
         pendingRestartRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingRestartRunnable = null
 
         if (!ttsSpeaking) {
-            beginListeningInternal()
+            beginListeningInternal(sessionId)
         }
     }
 
-    private fun stopSpeechOnMainThread() {
+    private fun stopSpeechOnMainThread(expectedSessionId: String?) {
+        // Ignore stale stop requests if a newer session has already started
+        if (!expectedSessionId.isNullOrBlank() && expectedSessionId != activeSttSessionId) {
+            return
+        }
+        val stoppedId = activeSttSessionId
         sttActive = false
         sttContinuous = false
         pendingRestartRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingRestartRunnable = null
+        destroyRecognizerInstance()
+        if (stoppedId.isNotEmpty() && !expectedSessionId.isNullOrBlank()) {
+            emitSttEvent("auritolk-stt-state", stoppedId, JSONObject().put("state", "idle"))
+        }
+    }
+
+    private fun destroyRecognizerInstance() {
         try {
             speechRecognizer?.cancel()
             speechRecognizer?.destroy()
@@ -263,26 +315,15 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
         speechRecognizer = null
     }
 
-    private fun destroyRecognizerInstance() {
-        try {
-            speechRecognizer?.cancel()
-            speechRecognizer?.destroy()
-        } catch (_: Exception) {
-            // Ignore
-        }
-        speechRecognizer = null
-    }
-
-    private fun createRecognizerForSession(): SpeechRecognizer? {
-        if (sttPreferOffline &&
-            !fallbackToStandardRecognizer &&
+    private fun createRecognizerForTier(tier: Int): SpeechRecognizer? {
+        if (tier == TIER_STRICT_ON_DEVICE &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             SpeechRecognizer.isOnDeviceRecognitionAvailable(this)
         ) {
             return try {
                 SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
             } catch (_: Exception) {
-                fallbackToStandardRecognizer = true
+                sttFallbackTier = TIER_STANDARD_PREFER_OFFLINE
                 if (SpeechRecognizer.isRecognitionAvailable(this)) {
                     SpeechRecognizer.createSpeechRecognizer(this)
                 } else {
@@ -299,123 +340,163 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
         return null
     }
 
-    private fun beginListeningInternal() {
-        if (!sttActive || ttsSpeaking) return
+    private fun beginListeningInternal(sessionId: String) {
+        if (!sttActive || ttsSpeaking || sessionId != activeSttSessionId) return
         destroyRecognizerInstance()
 
-        val recognizer = createRecognizerForSession()
+        // Skip strict on-device tier if the OS doesn't advertise it
+        if (sttFallbackTier == TIER_STRICT_ON_DEVICE &&
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !SpeechRecognizer.isOnDeviceRecognitionAvailable(this))
+        ) {
+            sttFallbackTier = TIER_STANDARD_PREFER_OFFLINE
+        }
+
+        val currentTier = sttFallbackTier
+        val recognizer = createRecognizerForTier(currentTier)
         if (recognizer == null) {
             sttActive = false
-            emitJsEvent(
+            emitSttEvent(
                 "auritolk-stt-error",
+                sessionId,
                 JSONObject()
                     .put("code", "service-unavailable")
                     .put("message", "No Android Speech Recognition service is enabled on this device.")
             )
+            emitSttEvent("auritolk-stt-state", sessionId, JSONObject().put("state", "idle"))
             return
         }
 
         speechRecognizer = recognizer
         recognizer.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
-                emitJsEvent("auritolk-stt-state", JSONObject().put("state", "listening"))
+                if (sessionId != activeSttSessionId || !sttActive) return
+                // Cache working tier so subsequent taps start instantaneously on this phone
+                if (currentTier > rememberedMinTier && currentTier <= TIER_STANDARD_COMPAT) {
+                    rememberedMinTier = currentTier
+                }
+                emitSttEvent("auritolk-stt-state", sessionId, JSONObject().put("state", "listening"))
             }
 
             override fun onBeginningOfSpeech() {}
 
             override fun onRmsChanged(rmsdB: Float) {
+                if (sessionId != activeSttSessionId || !sttActive) return
                 val now = System.currentTimeMillis()
                 if (now - lastRmsEmitMs < 60L) return
                 lastRmsEmitMs = now
                 val normalized = ((rmsdB + 2.0f) / 12.0f).coerceIn(0.0f, 1.0f)
-                emitJsEvent("auritolk-stt-rms", JSONObject().put("level", normalized.toDouble()))
+                emitSttEvent("auritolk-stt-rms", sessionId, JSONObject().put("level", normalized.toDouble()))
             }
 
             override fun onBufferReceived(buffer: ByteArray?) {}
 
             override fun onEndOfSpeech() {
-                emitJsEvent("auritolk-stt-rms", JSONObject().put("level", 0.0))
+                if (sessionId != activeSttSessionId) return
+                emitSttEvent("auritolk-stt-rms", sessionId, JSONObject().put("level", 0.0))
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
+                if (sessionId != activeSttSessionId || !sttActive || ttsSpeaking) return
                 val list = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val text = list?.firstOrNull()?.trim().orEmpty()
-                if (text.isNotEmpty() && sttActive && !ttsSpeaking) {
-                    emitJsEvent("auritolk-stt-partial", JSONObject().put("text", text))
+                if (text.isNotEmpty()) {
+                    emitSttEvent("auritolk-stt-partial", sessionId, JSONObject().put("text", text))
                 }
             }
 
             override fun onResults(results: Bundle?) {
+                if (sessionId != activeSttSessionId) return
                 val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val text = list?.firstOrNull()?.trim().orEmpty()
-                emitJsEvent("auritolk-stt-rms", JSONObject().put("level", 0.0))
+                emitSttEvent("auritolk-stt-rms", sessionId, JSONObject().put("level", 0.0))
                 if (text.isNotEmpty() && !ttsSpeaking) {
-                    emitJsEvent("auritolk-stt-final", JSONObject().put("text", text))
+                    emitSttEvent("auritolk-stt-final", sessionId, JSONObject().put("text", text))
                 }
                 if (sttActive && sttContinuous) {
                     if (!ttsSpeaking) {
-                        scheduleRestart(240L)
+                        scheduleRestart(sessionId, 240L)
                     }
                 } else {
                     sttActive = false
-                    emitJsEvent("auritolk-stt-state", JSONObject().put("state", "idle"))
+                    emitSttEvent("auritolk-stt-state", sessionId, JSONObject().put("state", "idle"))
                 }
             }
 
             override fun onError(error: Int) {
-                emitJsEvent("auritolk-stt-rms", JSONObject().put("level", 0.0))
-                if (!sttActive) return
+                if (sessionId != activeSttSessionId || !sttActive) return
+                emitSttEvent("auritolk-stt-rms", sessionId, JSONObject().put("level", 0.0))
 
-                // If strict on-device recognizer rejects a specific language pack, fall back to standard recognizer cleanly
-                if (!fallbackToStandardRecognizer &&
-                    (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
-                        error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
-                        error == SpeechRecognizer.ERROR_CLIENT ||
-                        error == SpeechRecognizer.ERROR_SERVER_DISCONNECTED)
-                ) {
-                    fallbackToStandardRecognizer = true
-                    scheduleRestart(220L)
+                // Progressive 4-tier fallback for language/offline/client rejections (codes 5, 11, 12, 13, 14, 15)
+                val isCompatibilityError =
+                    error == SpeechRecognizer.ERROR_CLIENT ||
+                        error == 11 || // ERROR_SERVER_DISCONNECTED
+                        error == 12 || // ERROR_LANGUAGE_NOT_SUPPORTED
+                        error == 13 || // ERROR_LANGUAGE_UNAVAILABLE
+                        error == 14 || // ERROR_CANNOT_CHECK_SUPPORT
+                        error == 15    // ERROR_CANNOT_LISTEN_TO_DOWNLOAD_EVENTS
+
+                if (isCompatibilityError && sttFallbackTier < TIER_STANDARD_DEFAULT_LOCALE) {
+                    sttFallbackTier += 1
+                    scheduleRestart(sessionId, 140L)
                     return
                 }
 
-                // In continuous meeting mode, silence / no-match / busy errors simply restart smoothly
+                // If strict offline tier fails because the OS offline speech pack isn't downloaded yet,
+                // escalate once to standard recognizer compatibility tier before reporting the setup notice.
+                if (sttFallbackTier <= TIER_STANDARD_PREFER_OFFLINE && (
+                        error == SpeechRecognizer.ERROR_NETWORK ||
+                            error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT
+                    )
+                ) {
+                    sttFallbackTier = TIER_STANDARD_COMPAT
+                    scheduleRestart(sessionId, 140L)
+                    return
+                }
+
                 if (sttContinuous && (
                         error == SpeechRecognizer.ERROR_NO_MATCH ||
                             error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
                             error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
                     )
                 ) {
-                    scheduleRestart(if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 500L else 320L)
+                    scheduleRestart(sessionId, if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 480L else 300L)
                     return
                 }
 
                 if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
                     sttActive = false
-                    emitJsEvent(
+                    emitSttEvent(
                         "auritolk-stt-error",
+                        sessionId,
                         JSONObject()
                             .put("code", "no-speech")
                             .put("message", "No speech detected — tap the button again and speak clearly near the mic.")
                     )
-                    emitJsEvent("auritolk-stt-state", JSONObject().put("state", "idle"))
+                    emitSttEvent("auritolk-stt-state", sessionId, JSONObject().put("state", "idle"))
                     return
                 }
 
                 val readable = when (error) {
-                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required for live speech."
-                    SpeechRecognizer.ERROR_AUDIO -> "Audio recording error — check Bluetooth headset or microphone."
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                        "Microphone permission is required for live speech."
+                    SpeechRecognizer.ERROR_AUDIO ->
+                        "Audio capture interrupted — check Bluetooth headset or device microphone."
                     SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
-                        "Offline speech pack for this language is not downloaded on Android Settings yet."
-                    else -> "Speech recognizer interrupted (code $error). Tap again to resume."
+                        "Offline speech pack not installed in Android Settings (Languages -> Speech -> Offline speech recognition). Connect once or install the language pack."
+                    12, 13 ->
+                        "This language pack is not yet installed in your phone's Speech Recognition settings. Choose English or install the language under Android Speech settings."
+                    else ->
+                        "Speech recognizer paused (code $error). Tap again to resume."
                 }
                 sttActive = false
-                emitJsEvent(
+                emitSttEvent(
                     "auritolk-stt-error",
+                    sessionId,
                     JSONObject()
                         .put("code", "error-$error")
                         .put("message", readable)
                 )
-                emitJsEvent("auritolk-stt-state", JSONObject().put("state", "idle"))
+                emitSttEvent("auritolk-stt-state", sessionId, JSONObject().put("state", "idle"))
             }
 
             override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -426,17 +507,23 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
-            if (sttPreferOffline) {
+
+            // Only request strict offline preference on Tier 0 and Tier 1
+            if (currentTier <= TIER_STANDARD_PREFER_OFFLINE && sttPreferOffline) {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
-            val requestedLang = sttLangBcp47
-            if (requestedLang.isNotEmpty() && !requestedLang.equals("auto", ignoreCase = true)) {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, requestedLang)
-            } else {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
-                if (Build.VERSION.SDK_INT >= 34) {
-                    putExtra("android.speech.extra.ENABLE_LANGUAGE_DETECTION", true)
-                    putExtra("android.speech.extra.ENABLE_LANGUAGE_SWITCH", "balanced")
+
+            // Tier 3 omits EXTRA_LANGUAGE completely so OEM recognizers use their native installed language cleanly
+            if (currentTier < TIER_STANDARD_DEFAULT_LOCALE) {
+                val requested = sttLangBcp47
+                if (requested.isNotEmpty() && !requested.equals("auto", ignoreCase = true)) {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, requested)
+                } else if (currentTier <= TIER_STANDARD_PREFER_OFFLINE) {
+                    // Use device locale only when well-formed; otherwise omit so recognizer picks default
+                    val defaultTag = Locale.getDefault().toLanguageTag()
+                    if (defaultTag.isNotBlank() && defaultTag != "und") {
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, defaultTag)
+                    }
                 }
             }
         }
@@ -444,23 +531,29 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
         try {
             recognizer.startListening(intent)
         } catch (e: Exception) {
+            if (sttFallbackTier < TIER_STANDARD_DEFAULT_LOCALE) {
+                sttFallbackTier += 1
+                scheduleRestart(sessionId, 140L)
+                return
+            }
             sttActive = false
-            emitJsEvent(
+            emitSttEvent(
                 "auritolk-stt-error",
+                sessionId,
                 JSONObject()
                     .put("code", "start-failed")
                     .put("message", e.localizedMessage ?: "Failed to start Android SpeechRecognizer.")
             )
-            emitJsEvent("auritolk-stt-state", JSONObject().put("state", "idle"))
+            emitSttEvent("auritolk-stt-state", sessionId, JSONObject().put("state", "idle"))
         }
     }
 
-    private fun scheduleRestart(delayMs: Long) {
+    private fun scheduleRestart(sessionId: String, delayMs: Long) {
         pendingRestartRunnable?.let { mainHandler.removeCallbacks(it) }
         val r = Runnable {
             pendingRestartRunnable = null
-            if (sttActive && !ttsSpeaking) {
-                beginListeningInternal()
+            if (sttActive && !ttsSpeaking && sessionId == activeSttSessionId) {
+                beginListeningInternal(sessionId)
             }
         }
         pendingRestartRunnable = r
@@ -611,18 +704,23 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
 
     inner class AuriTolkAndroidBridge {
         @JavascriptInterface
-        fun startSpeechRecognition(langBcp47: String, continuous: Boolean, preferOffline: Boolean): Boolean {
+        fun startSpeechRecognition(
+            sessionId: String,
+            langBcp47: String,
+            continuous: Boolean,
+            preferOffline: Boolean
+        ): Boolean {
+            val safeId = sessionId.ifBlank { "stt-${System.currentTimeMillis()}" }
             runOnUiThread {
-                startSpeechOnMainThread(langBcp47, continuous, preferOffline)
+                startSpeechOnMainThread(safeId, langBcp47, continuous, preferOffline)
             }
             return true
         }
 
         @JavascriptInterface
-        fun stopSpeechRecognition() {
+        fun stopSpeechRecognition(sessionId: String) {
             runOnUiThread {
-                stopSpeechOnMainThread()
-                emitJsEvent("auritolk-stt-state", JSONObject().put("state", "idle"))
+                stopSpeechOnMainThread(sessionId.ifBlank { null })
             }
         }
 
@@ -776,7 +874,6 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
             runOnUiThread {
                 try {
                     ttsSpeaking = true
-                    // Pause active STT immediately so Anti-Echo prevents self-transcription
                     pendingRestartRunnable?.let { mainHandler.removeCallbacks(it) }
                     pendingRestartRunnable = null
                     try {
@@ -793,7 +890,6 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
                     engine.setSpeechRate(clampedRate)
                     engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
 
-                    // Safety release timer in case OEM TTS engine omits UtteranceProgressListener callback
                     ttsSafetyReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
                     val maxDurationMs = ((clean.length * 85L) / clampedRate).toLong().coerceIn(2500L, 12000L)
                     val safety = Runnable {
@@ -851,6 +947,22 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
             } catch (_: Exception) {
                 false
             }
+        }
+
+        @JavascriptInterface
+        fun printCurrentPage(jobName: String): Boolean {
+            val wv = appWebView ?: return false
+            val safeJob = jobName.replace(Regex("[^a-zA-Z0-9 ._-]"), "").trim().ifBlank { "AuriTolk Summary" }
+            runOnUiThread {
+                try {
+                    val printManager = getSystemService(Context.PRINT_SERVICE) as? PrintManager ?: return@runOnUiThread
+                    val adapter = wv.createPrintDocumentAdapter(safeJob)
+                    printManager.print(safeJob, adapter, PrintAttributes.Builder().build())
+                } catch (_: Throwable) {
+                    // Ignore print edge cases on restricted OEM devices
+                }
+            }
+            return true
         }
 
         @JavascriptInterface

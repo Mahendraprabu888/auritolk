@@ -49,7 +49,7 @@ import { VoiceInterpreterView } from './features/interpreter/VoiceInterpreterVie
 import { MeetingStudioView } from './features/meeting/MeetingStudioView';
 import { ModelsPrivacyView } from './features/models/ModelsPrivacyView';
 
-const APP_VERSION = '0.2.1';
+const APP_VERSION = '0.2.2';
 
 const NAV_ITEMS: Array<{ id: AppTab; label: string; shortLabel: string; icon: typeof Radio }> = [
   { id: 'meeting', label: 'Live Meeting', shortLabel: 'Meeting', icon: Radio },

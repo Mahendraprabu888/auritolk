@@ -299,6 +299,12 @@ export function ModelsPrivacyView({
                   placeholder="Set 4+ char PIN"
                   value={pinDraft}
                   onChange={(e) => setPinDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleEnablePin();
+                    }
+                  }}
                 />
                 <button type="button" className="btn btn-sm btn-primary" onClick={() => void handleEnablePin()}>
                   Enable Lock

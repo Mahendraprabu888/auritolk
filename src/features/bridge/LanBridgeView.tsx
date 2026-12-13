@@ -132,7 +132,11 @@ export function LanBridgeView({ autoFocusScannerTrigger }: LanBridgeViewProps) {
             e2eCipher: 'X25519+AES-256-GCM',
           });
           setSecondsLeft(Math.max(1, Math.ceil((nativeInfo.expiresAtMs - Date.now()) / 1000)));
-          setHostStatus(`Native encrypted LAN WebSocket listening at ${nativeInfo.lanEndpoint}`);
+          const portMatch = nativeInfo.lanEndpoint.match(/:(\d+)\//);
+          const portHint = portMatch
+            ? ` (Port ${portMatch[1]} open on LAN — use your device's Wi-Fi IP if pairing from another device)`
+            : '';
+          setHostStatus(`Native encrypted LAN WebSocket listening at ${nativeInfo.lanEndpoint}${portHint}`);
           return;
         }
       }

@@ -215,7 +215,9 @@ export function VoiceInterpreterView({
           setMicNotice(message);
         },
         onStateChange: (state) => {
-          if (state === 'idle') {
+          if (state === 'listening') {
+            setListeningSide(side);
+          } else if (state === 'idle') {
             setListeningSide('idle');
             setMicLevel(0);
           }
@@ -439,6 +441,14 @@ export function VoiceInterpreterView({
               </button>
             </div>
           </div>
+          {listeningSide === 'partner' && (
+            <div className="control-row" style={{ fontSize: '0.78rem', color: 'var(--accent)' }}>
+              <span>Live Mic</span>
+              <div className="meter-track" aria-label="Guest live microphone level">
+                <div className="meter-fill" style={{ width: `${Math.round(micLevel * 100)}%` }} />
+              </div>
+            </div>
+          )}
           <p className="interpreter-text" aria-live="polite">
             {listeningSide === 'partner'
               ? interimText
@@ -488,6 +498,14 @@ export function VoiceInterpreterView({
               </button>
             </div>
           </div>
+          {listeningSide === 'you' && (
+            <div className="control-row" style={{ fontSize: '0.78rem', color: 'var(--success)' }}>
+              <span>Live Mic</span>
+              <div className="meter-track" aria-label="Your live microphone level">
+                <div className="meter-fill" style={{ width: `${Math.round(micLevel * 100)}%` }} />
+              </div>
+            </div>
+          )}
           <p className="interpreter-text" aria-live="polite">
             {listeningSide === 'you'
               ? interimText
@@ -521,6 +539,12 @@ export function VoiceInterpreterView({
             placeholder="Spoken phrase (e.g., Where is the train station?)..."
             value={inputText}
             onChange={(e) => setInputText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && inputText.trim()) {
+                e.preventDefault();
+                void speakAndRecordTurn('you');
+              }
+            }}
           />
           <input
             type="text"
@@ -529,6 +553,12 @@ export function VoiceInterpreterView({
             placeholder="Translated phrase (auto-translated if blank)..."
             value={translatedInput}
             onChange={(e) => setTranslatedInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && inputText.trim()) {
+                e.preventDefault();
+                void speakAndRecordTurn('you');
+              }
+            }}
           />
           <button
             type="button"

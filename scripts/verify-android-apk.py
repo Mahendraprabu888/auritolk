@@ -141,6 +141,7 @@ def verify_apk(apk_path: pathlib.Path, resources_txt_path: pathlib.Path | None =
             "virtual:deleteLanguagePack",
             "virtual:wipeLanguagePacks",
             "virtual:speak",
+            "virtual:printCurrentPage",
             "virtual:shareOrSaveFile",
         ):
             assert method in all_classes[bridge_cls], f"Missing {method} on {bridge_cls}"

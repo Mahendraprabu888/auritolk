@@ -187,7 +187,7 @@ describe('Cross-Platform QA Hardening Suite', () => {
     expect(copyMock).toHaveBeenCalledTimes(1);
   });
 
-  it('LiveSpeechController streams real partial/final transcripts and RMS levels from Android native SpeechRecognizer', async () => {
+  it('LiveSpeechController isolates sessions by sessionId so stale stop/idle events never kill a new Tap-to-Speak session', async () => {
     const startSttMock = vi.fn(() => true);
     const stopSttMock = vi.fn();
     (window as unknown as Record<string, unknown>).__AURITOLK_ANDROID__ = {
@@ -198,31 +198,64 @@ describe('Cross-Platform QA Hardening Suite', () => {
     const partials: string[] = [];
     const finals: string[] = [];
     const levels: number[] = [];
+    const states: string[] = [];
     const gate = new AntiEchoGate(0);
     const controller = new LiveSpeechController();
 
-    const started = await controller.start(
+    const started1 = await controller.start(
       { languageCode: 'auto', continuous: true, preferOffline: true, antiEchoGate: gate },
       {
         onPartial: (t) => partials.push(t),
         onFinal: (t) => finals.push(t),
         onLevel: (l) => levels.push(l),
+        onStateChange: (s) => states.push(s),
       },
     );
-    expect(started.ok).toBe(true);
-    expect(started.engine).toBe('android-native');
-    expect(startSttMock).toHaveBeenCalledWith('auto', true, true);
+    expect(started1.ok).toBe(true);
+    expect(started1.engine).toBe('android-native');
+    const session1Id = (startSttMock.mock.calls[0] as unknown as [string, string, boolean, boolean])[0];
+    expect(startSttMock).toHaveBeenCalledWith(session1Id, 'auto', true, true);
 
-    window.dispatchEvent(new CustomEvent('auritolk-stt-rms', { detail: { level: 0.72 } }));
-    window.dispatchEvent(new CustomEvent('auritolk-stt-partial', { detail: { text: 'Hello can you' } }));
-    window.dispatchEvent(new CustomEvent('auritolk-stt-final', { detail: { text: 'Hello can you hear me?' } }));
+    window.dispatchEvent(new CustomEvent('auritolk-stt-rms', { detail: { sessionId: session1Id, level: 0.72 } }));
+    window.dispatchEvent(new CustomEvent('auritolk-stt-partial', { detail: { sessionId: session1Id, text: 'Hello can you' } }));
+    window.dispatchEvent(new CustomEvent('auritolk-stt-final', { detail: { sessionId: session1Id, text: 'Hello can you hear me?' } }));
 
     expect(levels).toContain(0.72);
     expect(partials).toContain('Hello can you');
     expect(finals).toEqual(['Hello can you hear me?']);
 
+    // Simulate session1 ending with error -> idle, then immediately starting session2 (Tap to Speak)
+    window.dispatchEvent(new CustomEvent('auritolk-stt-state', { detail: { sessionId: session1Id, state: 'idle' } }));
+    stopSttMock.mockClear();
+
+    const finals2: string[] = [];
+    const states2: string[] = [];
+    const started2 = await controller.start(
+      { languageCode: 'en', continuous: false, preferOffline: true, antiEchoGate: gate },
+      {
+        onFinal: (t) => finals2.push(t),
+        onStateChange: (s) => states2.push(s),
+      },
+    );
+    expect(started2.ok).toBe(true);
+    // Must NOT emit spurious stopSpeechRecognition() when already idle
+    expect(stopSttMock).not.toHaveBeenCalled();
+
+    const session2Id = (startSttMock.mock.calls[1] as unknown as [string, string, boolean, boolean])[0];
+    expect(session2Id).not.toBe(session1Id);
+
+    // Delayed stale idle & error events from session1 MUST be ignored by session2
+    window.dispatchEvent(new CustomEvent('auritolk-stt-state', { detail: { sessionId: session1Id, state: 'idle' } }));
+    window.dispatchEvent(new CustomEvent('auritolk-stt-error', { detail: { sessionId: session1Id, message: 'stale' } }));
+    expect(controller.isActive()).toBe(true);
+    expect(states2).toEqual(['listening']);
+
+    // Real final speech on session2 still arrives cleanly
+    window.dispatchEvent(new CustomEvent('auritolk-stt-final', { detail: { sessionId: session2Id, text: 'Second tap works!' } }));
+    expect(finals2).toEqual(['Second tap works!']);
+
     controller.stop();
-    expect(stopSttMock).toHaveBeenCalledTimes(1);
+    expect(stopSttMock).toHaveBeenCalledWith(session2Id);
   });
 
   it('detectLanguageOffline & translateOffline detect scripts offline and route Android ML Kit translations', async () => {
@@ -312,9 +345,9 @@ describe('Cross-Platform QA Hardening Suite', () => {
     fireEvent.click(screen.getByRole('button', { name: /Start Live Meeting/i }));
     await waitFor(() => expect(startSttMock).toHaveBeenCalledTimes(1));
 
-    // Partial caption appears immediately while speaking
+    // Partial caption appears immediately while speaking (both top hearing banner and captions feed)
     window.dispatchEvent(new CustomEvent('auritolk-stt-partial', { detail: { text: '明日バージョン2' } }));
-    await waitFor(() => expect(screen.getByText(/明日バージョン2/)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getAllByText(/明日バージョン2/).length).toBeGreaterThanOrEqual(1));
 
     // Finalized speech translates via ML Kit and updates Live Bilingual Captions
     window.dispatchEvent(new CustomEvent('auritolk-stt-final', { detail: { text: '明日バージョン2を出荷しましょう。' } }));
@@ -388,6 +421,60 @@ describe('Cross-Platform QA Hardening Suite', () => {
 
     await waitFor(() => expect(screen.getByText('出口はあちらです。')).toBeInTheDocument());
     expect(speakMock).toHaveBeenCalledWith('出口はあちらです。', 'ja-JP', 1.0);
+  });
+
+  it('VoiceInterpreterView preserves active Tap to Speak state during direct handoff from Listen to Guest with delayed stale idle', async () => {
+    const startSttMock = vi.fn((sessionId: string) => {
+      queueMicrotask(() => {
+        window.dispatchEvent(
+          new CustomEvent('auritolk-stt-state', { detail: { sessionId, state: 'listening' } }),
+        );
+      });
+      return true;
+    });
+    const stopSttMock = vi.fn((stoppedSessionId?: string) => {
+      // Simulate delayed async Kotlin idle emission for the previously stopped session
+      setTimeout(() => {
+        window.dispatchEvent(
+          new CustomEvent('auritolk-stt-state', {
+            detail: { sessionId: stoppedSessionId, state: 'idle' },
+          }),
+        );
+      }, 25);
+    });
+
+    (window as unknown as Record<string, unknown>).__AURITOLK_ANDROID__ = {
+      startSpeechRecognition: startSttMock,
+      stopSpeechRecognition: stopSttMock,
+      speak: vi.fn(() => true),
+      stopTts: vi.fn(),
+    };
+
+    const gate = new AntiEchoGate(0);
+    const tts = new OfflineWebSpeechTtsAdapter(gate);
+
+    render(
+      <VoiceInterpreterView
+        settings={DEFAULT_PRIVACY_SETTINGS}
+        ttsAdapter={tts}
+        antiEchoGate={gate}
+        autoStartTrigger={0}
+        onUpdateSettings={async () => undefined}
+        onSessionSaved={async () => undefined}
+      />,
+    );
+
+    // Start Listen to Guest, then IMMEDIATELY switch directly to Tap to Speak while Guest is still active
+    fireEvent.click(screen.getByRole('button', { name: /Listen to Guest/i }));
+    await waitFor(() => expect(screen.getByText(/Listening to Guest/i)).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: /Tap to Speak/i }));
+    await waitFor(() => expect(screen.getByText(/Listening to You/i)).toBeInTheDocument());
+
+    // Wait past the delayed stale idle event (25ms) and verify Tap to Speak is STILL actively listening!
+    await new Promise((r) => setTimeout(r, 60));
+    expect(screen.getByText(/Listening to You/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Stop Listening/i })).toBeInTheDocument();
   });
 
   it('ModelsPrivacyView exposes Android ML Kit Offline Translation Packs with download/delete lifecycle', async () => {
@@ -477,12 +564,22 @@ describe('Cross-Platform QA Hardening Suite', () => {
     });
   });
 
-  it('preserves GitHub Pages subpath in GuidesView iPhone Shortcut URLs', () => {
+  it('preserves GitHub Pages subpath in GuidesView iPhone Shortcut URLs and uses Android native clipboard on Copy URL', () => {
+    const copyMock = vi.fn(() => true);
+    (window as unknown as Record<string, unknown>).__AURITOLK_ANDROID__ = {
+      copyConcealed: copyMock,
+    };
     window.history.replaceState({}, '', '/auritolk/');
     const caps = detectPlatform('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)');
     render(<GuidesView capabilities={caps} onRerunWizard={() => undefined} />);
     const codes = screen.getAllByText(/\/auritolk\/\?quick=/);
     expect(codes.length).toBe(4);
+    const copyBtns = screen.getAllByRole('button', { name: /Copy URL/i });
+    fireEvent.click(copyBtns[0]!);
+    expect(copyMock).toHaveBeenCalledWith(
+      'AuriTolk Shortcut URL',
+      expect.stringContaining('/auritolk/?quick=meeting'),
+    );
     window.history.replaceState({}, '', '/');
   });
 

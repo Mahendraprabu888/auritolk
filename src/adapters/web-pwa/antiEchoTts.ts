@@ -69,8 +69,13 @@ export class AntiEchoGate {
 }
 
 export interface AndroidNativeBridge {
-  startSpeechRecognition?: (langBcp47: string, continuous: boolean, preferOffline: boolean) => boolean;
-  stopSpeechRecognition?: () => void;
+  startSpeechRecognition?: (
+    sessionId: string,
+    langBcp47: string,
+    continuous: boolean,
+    preferOffline: boolean,
+  ) => boolean;
+  stopSpeechRecognition?: (sessionId: string) => void;
   translateText?: (
     reqId: string,
     text: string,
@@ -86,6 +91,7 @@ export interface AndroidNativeBridge {
   stopTts?: () => void;
   setAntiCapture?: (enabled: boolean) => void;
   copyConcealed?: (label: string, text: string) => boolean;
+  printCurrentPage?: (jobName: string) => boolean;
   shareOrSaveFile?: (filename: string, mimeType: string, base64Data: string) => boolean;
   consumePendingQuickAction?: () => string;
 }

@@ -86,12 +86,14 @@ export function buildOfflineSummary(
 
   const pinnedCount = segments.filter((s) => s.pinned).length;
   const languagesDetected = Array.from(new Set(segments.map((s) => s.detectedLanguage.toUpperCase())));
+  const turnLabel = segments.length === 1 ? '1 turn' : `${segments.length} turns`;
+  const utteranceLabel = segments.length === 1 ? '1 utterance' : `${segments.length} utterances`;
   const overview =
     style === 'action-items'
-      ? `Captured ${segments.length} turns across ${languagesDetected.join(', ')} with ${actionItems.length} action item(s) and ${decisions.length} decision(s).`
+      ? `Captured ${turnLabel} across ${languagesDetected.join(', ')} with ${actionItems.length} action item(s) and ${decisions.length} decision(s).`
       : style === 'detailed'
-        ? `Multilingual offline session covering ${segments.length} turns (${languagesDetected.join(', ')}), ${pinnedCount} pinned highlight(s), ${decisions.length} decision(s), and ${actionItems.length} identified next step(s).`
-        : `${segments.length} utterances transcribed (${languagesDetected.join(', ')}). ${decisions[0] ?? keyPoints[0] ?? 'Session captured offline.'}`;
+        ? `Multilingual offline session covering ${turnLabel} (${languagesDetected.join(', ')}), ${pinnedCount} pinned highlight(s), ${decisions.length} decision(s), and ${actionItems.length} identified next step(s).`
+        : `${utteranceLabel} transcribed (${languagesDetected.join(', ')}). ${decisions[0] ?? keyPoints[0] ?? 'Session captured offline.'}`;
 
   return {
     style,

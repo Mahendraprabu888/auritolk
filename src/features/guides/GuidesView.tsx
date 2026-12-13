@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { BookOpen, Copy, Search, Sparkles } from 'lucide-react';
 import type { PlatformCapabilities } from '../../adapters/platform';
+import { getAndroidNativeBridge } from '../../adapters/web-pwa/antiEchoTts';
 import type { PlatformKind } from '../../core/types';
 import { OFFLINE_GUIDES } from './guideContent';
 
@@ -55,6 +56,12 @@ export function GuidesView({ capabilities, onRerunWizard }: GuidesViewProps) {
   ];
 
   const copyQuickLink = async (url: string) => {
+    const androidCopied = getAndroidNativeBridge()?.copyConcealed?.('AuriTolk Shortcut URL', url);
+    if (androidCopied) {
+      setCopiedUrl(url);
+      setTimeout(() => setCopiedUrl(null), 2000);
+      return;
+    }
     try {
       await navigator.clipboard?.writeText(url);
       setCopiedUrl(url);

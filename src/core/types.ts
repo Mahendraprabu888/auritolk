@@ -5,9 +5,19 @@ export type HardwareTier = 'desktop-balanced' | 'desktop-lite' | 'mobile-lite';
 export type AudioMode = 'earbuds-loopback' | 'device-speaker' | 'lan-bridge';
 export type SpeakerChannel = 'you' | 'meeting' | 'partner';
 export type SummaryStyle = 'executive' | 'detailed' | 'action-items';
-export type SessionMode = 'meeting' | 'interpreter';
+export type SessionMode = 'meeting' | 'interpreter' | 'text' | 'camera';
+export type LiveTranslateMode = 'listening' | 'conversation' | 'text-only';
+export type AudioOutputRoute = 'auto-private' | 'earpiece' | 'headphones' | 'speaker';
 export type CaptionLayout = 'side-by-side' | 'stacked' | 'translated-only';
-export type AppTab = 'meeting' | 'interpreter' | 'history' | 'bridge' | 'models' | 'guides';
+export type AppTab =
+  | 'interpreter'
+  | 'text'
+  | 'camera'
+  | 'meeting'
+  | 'history'
+  | 'bridge'
+  | 'models'
+  | 'guides';
 
 export interface TranscriptSegment {
   id: string;

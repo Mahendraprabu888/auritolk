@@ -624,6 +624,137 @@ dialog.modal-dialog::backdrop {
   gap: 12px;
 }
 
+.mode-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  padding: 5px;
+  border-radius: var(--radius-md);
+  background: rgba(2, 6, 23, 0.55);
+  border: 1px solid var(--border);
+}
+
+.mode-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.mode-tab-btn.active {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: var(--accent);
+}
+
+.textarea {
+  width: 100%;
+  box-sizing: border-box;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: rgba(2, 6, 23, 0.55);
+  color: var(--text);
+  padding: 12px;
+  font-family: inherit;
+  font-size: 0.96rem;
+  line-height: 1.5;
+  resize: vertical;
+  min-height: 128px;
+}
+
+.textarea:focus {
+  outline: 2px solid rgba(56, 189, 248, 0.5);
+  border-color: var(--accent);
+}
+
+.translation-output-box {
+  min-height: 128px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: rgba(15, 23, 42, 0.55);
+  padding: 12px;
+  overflow-wrap: anywhere;
+}
+
+.camera-stage {
+  width: 100%;
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: #020617;
+  display: flex;
+  justify-content: center;
+}
+
+.camera-media {
+  width: 100%;
+  max-height: 360px;
+  object-fit: contain;
+  display: block;
+}
+
+.ocr-blocks-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.more-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  background: rgba(2, 6, 23, 0.7);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.more-drawer {
+  width: min(560px, 100%);
+  background: var(--bg-card);
+  border-top: 1px solid var(--border-strong);
+  border-radius: 18px 18px 0 0;
+  padding: 16px 16px calc(80px + env(safe-area-inset-bottom, 0px));
+  box-shadow: var(--shadow);
+}
+
+.more-drawer-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 10px;
+}
+
+.more-drawer-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 13px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: rgba(148, 163, 184, 0.08);
+  color: var(--text);
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+
+.more-drawer-item.active {
+  border-color: rgba(56, 189, 248, 0.5);
+  background: rgba(56, 189, 248, 0.14);
+  color: var(--accent);
+}
+
 .bottom-nav {
   display: none;
 }
@@ -631,7 +762,7 @@ dialog.modal-dialog::backdrop {
 @media (max-width: 960px) {
   .app-shell {
     grid-template-columns: 1fr;
-    padding-bottom: calc(74px + env(safe-area-inset-bottom));
+    padding-bottom: calc(74px + env(safe-area-inset-bottom, 0px));
   }
 
   .sidebar {
@@ -639,7 +770,7 @@ dialog.modal-dialog::backdrop {
   }
 
   .main-area {
-    padding: 14px 12px 24px;
+    padding: calc(14px + env(safe-area-inset-top, 0px)) 12px 24px;
   }
 
   .card {
@@ -651,7 +782,7 @@ dialog.modal-dialog::backdrop {
   }
 
   .floating-bar {
-    bottom: calc(82px + env(safe-area-inset-bottom));
+    bottom: calc(82px + env(safe-area-inset-bottom, 0px));
     right: 12px;
     left: 12px;
     width: auto;
@@ -670,13 +801,13 @@ dialog.modal-dialog::backdrop {
     left: 0;
     right: 0;
     bottom: 0;
-    z-index: 30;
+    z-index: 50;
     display: grid;
-    grid-template-columns: repeat(6, 1fr);
+    grid-template-columns: repeat(5, 1fr);
     background: rgba(15, 23, 42, 0.96);
     backdrop-filter: blur(12px);
     border-top: 1px solid var(--border);
-    padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
+    padding: 6px 4px calc(6px + env(safe-area-inset-bottom, 0px));
   }
 
   .bottom-nav-btn {
@@ -688,7 +819,7 @@ dialog.modal-dialog::backdrop {
     border: none;
     background: transparent;
     color: var(--text-muted);
-    font-size: 0.66rem;
+    font-size: 0.7rem;
     font-weight: 600;
     cursor: pointer;
     border-radius: 8px;

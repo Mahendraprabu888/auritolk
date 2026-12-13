@@ -2,13 +2,17 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   BookOpen,
+  Camera,
   Cpu,
   FileText,
+  Languages,
   Lock,
+  MoreHorizontal,
   Radio,
   RefreshCw,
   Shield,
   Wifi,
+  X,
 } from 'lucide-react';
 import { registerAuriTolkSw, type SwController } from './pwa/registerSw';
 import {
@@ -42,23 +46,30 @@ import {
   type WipeVerificationReport,
 } from './core/types';
 import { LanBridgeView } from './features/bridge/LanBridgeView';
+import { CameraTranslateView } from './features/camera/CameraTranslateView';
 import { GuidesView } from './features/guides/GuidesView';
 import { OnboardingWizard } from './features/guides/OnboardingWizard';
 import { HistoryView } from './features/history/HistoryView';
 import { VoiceInterpreterView } from './features/interpreter/VoiceInterpreterView';
 import { MeetingStudioView } from './features/meeting/MeetingStudioView';
 import { ModelsPrivacyView } from './features/models/ModelsPrivacyView';
+import { TextTranslateView } from './features/text/TextTranslateView';
 
-const APP_VERSION = '0.3.0';
+const APP_VERSION = '0.4.0';
 
 const NAV_ITEMS: Array<{ id: AppTab; label: string; shortLabel: string; icon: typeof Radio }> = [
+  { id: 'interpreter', label: 'Voice Interpreter', shortLabel: 'Live', icon: ArrowLeftRight },
+  { id: 'text', label: 'Text Translate', shortLabel: 'Text', icon: Languages },
+  { id: 'camera', label: 'Camera Translate', shortLabel: 'Camera', icon: Camera },
   { id: 'meeting', label: 'Live Meeting', shortLabel: 'Meeting', icon: Radio },
-  { id: 'interpreter', label: 'Voice Interpreter', shortLabel: 'Voice', icon: ArrowLeftRight },
   { id: 'history', label: 'History & Share', shortLabel: 'History', icon: FileText },
   { id: 'bridge', label: 'LAN QR Bridge', shortLabel: 'Bridge', icon: Wifi },
   { id: 'models', label: 'Models & Privacy', shortLabel: 'Privacy', icon: Cpu },
   { id: 'guides', label: 'Offline Guides', shortLabel: 'Guides', icon: BookOpen },
 ];
+
+const PRIMARY_MOBILE_TAB_IDS: readonly AppTab[] = ['interpreter', 'text', 'camera', 'meeting'];
+const MORE_MOBILE_TAB_IDS: readonly AppTab[] = ['history', 'bridge', 'models', 'guides'];
 
 export function App() {
   const capabilities = useMemo(() => detectPlatform(), []);
@@ -103,7 +114,10 @@ export function App() {
   const [privacyBlurActive, setPrivacyBlurActive] = useState(false);
   const [floatingBarOpen, setFloatingBarOpen] = useState(false);
   const [latestCaption, setLatestCaption] = useState<TranscriptSegment | null>(null);
-  const [recordingActive, setRecordingActive] = useState(false);
+  const [meetingRecording, setMeetingRecording] = useState(false);
+  const [liveRecording, setLiveRecording] = useState(false);
+  const [moreDrawerOpen, setMoreDrawerOpen] = useState(false);
+  const recordingActive = meetingRecording || liveRecording;
 
   const [meetingAutoStart, setMeetingAutoStart] = useState(0);
   const [interpreterAutoStart, setInterpreterAutoStart] = useState(0);
@@ -351,7 +365,7 @@ export function App() {
             </div>
           </header>
 
-          {/* Keep Live Meeting Studio mounted so switching tabs mid-meeting preserves recording & captions */}
+          {/* Keep Live Meeting Studio & Live Voice Translate mounted so tab switching never drops active sessions */}
           <div className="tab-panel" hidden={activeTab !== 'meeting'}>
             <MeetingStudioView
               capabilities={capabilities}
@@ -369,17 +383,34 @@ export function App() {
               }}
               onLatestCaptionChange={setLatestCaption}
               onSessionSaved={handleSessionSaved}
-              onRecordingStateChange={setRecordingActive}
+              onRecordingStateChange={setMeetingRecording}
             />
           </div>
 
-          {activeTab === 'interpreter' && (
+          <div className="tab-panel" hidden={activeTab !== 'interpreter'}>
             <VoiceInterpreterView
               settings={settings}
               ttsAdapter={ttsAdapter}
               antiEchoGate={antiEchoGate}
               autoStartTrigger={interpreterAutoStart}
               onUpdateSettings={handleUpdateSettings}
+              onSessionSaved={handleSessionSaved}
+              onRecordingStateChange={setLiveRecording}
+            />
+          </div>
+
+          {activeTab === 'text' && (
+            <TextTranslateView
+              settings={settings}
+              ttsAdapter={ttsAdapter}
+              onSessionSaved={handleSessionSaved}
+            />
+          )}
+
+          {activeTab === 'camera' && (
+            <CameraTranslateView
+              settings={settings}
+              ttsAdapter={ttsAdapter}
               onSessionSaved={handleSessionSaved}
             />
           )}
@@ -424,7 +455,8 @@ export function App() {
       </main>
 
       <nav className="bottom-nav" aria-label="Mobile navigation">
-        {NAV_ITEMS.map((item) => {
+        {PRIMARY_MOBILE_TAB_IDS.map((tabId) => {
+          const item = NAV_ITEMS.find((n) => n.id === tabId)!;
           const Icon = item.icon;
           return (
             <button
@@ -432,14 +464,74 @@ export function App() {
               type="button"
               className="bottom-nav-btn"
               aria-current={activeTab === item.id ? 'page' : undefined}
-              onClick={() => setActiveTab(item.id)}
+              onClick={() => {
+                setMoreDrawerOpen(false);
+                setActiveTab(item.id);
+              }}
             >
               <Icon size={18} />
               <span>{item.shortLabel}</span>
             </button>
           );
         })}
+        <button
+          type="button"
+          className="bottom-nav-btn"
+          aria-expanded={moreDrawerOpen}
+          aria-current={MORE_MOBILE_TAB_IDS.includes(activeTab) ? 'page' : undefined}
+          onClick={() => setMoreDrawerOpen((open) => !open)}
+        >
+          <MoreHorizontal size={18} />
+          <span>More</span>
+        </button>
       </nav>
+
+      {moreDrawerOpen && (
+        <div
+          className="more-drawer-backdrop"
+          role="presentation"
+          onClick={() => setMoreDrawerOpen(false)}
+        >
+          <div
+            className="more-drawer"
+            role="dialog"
+            aria-label="More AuriTolk tools"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="segment-meta" style={{ marginBottom: 10 }}>
+              <strong style={{ fontSize: '0.95rem' }}>More Tools &amp; Privacy</strong>
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-label="Close more menu"
+                onClick={() => setMoreDrawerOpen(false)}
+              >
+                <X size={14} /> Close
+              </button>
+            </div>
+            <div className="more-drawer-grid">
+              {MORE_MOBILE_TAB_IDS.map((tabId) => {
+                const item = NAV_ITEMS.find((n) => n.id === tabId)!;
+                const Icon = item.icon;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`more-drawer-item ${activeTab === item.id ? 'active' : ''}`}
+                    onClick={() => {
+                      setActiveTab(item.id);
+                      setMoreDrawerOpen(false);
+                    }}
+                  >
+                    <Icon size={18} />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
 
       <FloatingCaptionsBar
         open={floatingBarOpen}

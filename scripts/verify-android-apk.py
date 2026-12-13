@@ -117,7 +117,15 @@ def verify_apk(apk_path: pathlib.Path, resources_txt_path: pathlib.Path | None =
         )
 
         am = z.read("AndroidManifest.xml")
-        for required in ("RECORD_AUDIO", "MODIFY_AUDIO_SETTINGS", "RecognitionService", "TTS_SERVICE"):
+        for required in (
+            "RECORD_AUDIO",
+            "MODIFY_AUDIO_SETTINGS",
+            "CAMERA",
+            "WAKE_LOCK",
+            "FOREGROUND_SERVICE_MICROPHONE",
+            "RecognitionService",
+            "TTS_SERVICE",
+        ):
             assert required.encode("utf-16le") in am, f"Missing {required} in AndroidManifest.xml"
 
         all_classes: dict[str, set[str]] = {}
@@ -136,6 +144,15 @@ def verify_apk(apk_path: pathlib.Path, resources_txt_path: pathlib.Path | None =
         for method in (
             "virtual:setSpeechTargetLanguage",
             "virtual:getSpeechEngineInfo",
+            "virtual:setLiveSessionConfig",
+            "virtual:setAudioOutputRoute",
+            "virtual:getAudioOutputStatus",
+            "virtual:startBackgroundAudioService",
+            "virtual:stopBackgroundAudioService",
+            "virtual:consumeBufferedBackgroundTurns",
+            "virtual:hasCameraPermission",
+            "virtual:requestCameraPermission",
+            "virtual:recognizeImageText",
             "virtual:startSpeechRecognition",
             "virtual:finishSpeechRecognition",
             "virtual:stopSpeechRecognition",
@@ -190,25 +207,37 @@ def verify_apk(apk_path: pathlib.Path, resources_txt_path: pathlib.Path | None =
                 f"R8 obfuscated/stripped getComponents() on {reg}: {all_classes[reg]}"
             )
 
-        # 3. Verify ML Kit runtime model management classes were not stripped/obfuscated by R8
+        # 3. Verify ML Kit runtime model management & 5-script offline OCR classes exist in DEX
         for mlkit_cls in (
             "Lcom/google/mlkit/common/model/RemoteModelManager;",
             "Lcom/google/mlkit/nl/translate/TranslateRemoteModel;",
             "Lcom/google/mlkit/nl/languageid/LanguageIdentification;",
             "Lcom/google/mlkit/nl/translate/Translation;",
+            "Lcom/google/mlkit/vision/text/TextRecognition;",
+            "Lcom/google/mlkit/vision/text/chinese/ChineseTextRecognizerOptions;",
+            "Lcom/google/mlkit/vision/text/japanese/JapaneseTextRecognizerOptions;",
+            "Lcom/google/mlkit/vision/text/korean/KoreanTextRecognizerOptions;",
+            "Lcom/google/mlkit/vision/text/devanagari/DevanagariTextRecognizerOptions;",
         ):
             assert mlkit_cls in all_classes, f"R8 stripped/obfuscated required ML Kit class {mlkit_cls}"
 
-        # 4. Verify all Manifest providers, services, receivers, activities retain <init>()
+        # 4. Verify ALL Manifest-referenced ML Kit / Firebase ComponentRegistrars (incl. all 5 OCR packs)
+        #    retain BOTH <init>() and getComponents() in DEX!
         am_strings = sorted(
             set(s.decode("utf-16le") for s in re.findall(rb"(?:[\x20-\x7e]\x00){4,}", am))
         )
+        manifest_registrars = 0
         for s in am_strings:
             if s.startswith("com.firebase.components:"):
+                manifest_registrars += 1
                 cls_desc = "L" + s.split(":", 1)[1].replace(".", "/") + ";"
                 assert cls_desc in all_classes and "direct:<init>" in all_classes[cls_desc], (
                     f"Manifest registrar {cls_desc} missing <init>() in DEX"
                 )
+                assert "virtual:getComponents" in all_classes[cls_desc], (
+                    f"Manifest registrar {cls_desc} missing getComponents() in DEX: {all_classes[cls_desc]}"
+                )
+        assert manifest_registrars >= 5, f"Expected >=5 ML Kit registrars in Manifest, found {manifest_registrars}"
 
     print(
         f"VERIFIED {apk_path.name}: single window + permissions/queries + custom AuriTolk icon (#070C18) "

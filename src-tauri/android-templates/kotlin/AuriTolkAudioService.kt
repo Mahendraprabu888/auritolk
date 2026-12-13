@@ -5,16 +5,20 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 
 /**
- * Foreground Service keeping microphone & optional AudioPlaybackCapture active when the screen locks.
+ * Android 14-16+ compliant Foreground Service keeping microphone capture, on-device whisper.cpp,
+ * and private earpiece/earbuds TTS alive when the user minimizes AuriTolk, switches apps, or locks the screen.
+ *
  * Privacy guarantee: Notification text stays strictly neutral ("AuriTolk — Active") so third-party
- * apps holding NotificationListenerService can NEVER harvest meeting titles or speech snippets.
+ * apps holding NotificationListenerService can NEVER harvest meeting topics or spoken text.
  */
 class AuriTolkAudioService : Service() {
 
@@ -23,45 +27,121 @@ class AuriTolkAudioService : Service() {
         const val NOTIFICATION_ID = 4101
         const val ACTION_START = "com.auritolk.app.ACTION_START_AUDIO"
         const val ACTION_PAUSE = "com.auritolk.app.ACTION_PAUSE_AUDIO"
-        const val ACTION_PIN = "com.auritolk.app.ACTION_PIN_HIGHLIGHT"
+        const val ACTION_RESUME = "com.auritolk.app.ACTION_RESUME_AUDIO"
         const val ACTION_STOP = "com.auritolk.app.ACTION_STOP_AUDIO"
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
+        @Volatile
+        var controlListener: ((String) -> Unit)? = null
     }
+
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                isRunning = false
+                releaseWakeLock()
+                controlListener?.invoke("stop")
+                try {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                } catch (_: Throwable) {
+                    // Ignore
+                }
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_START, ACTION_PAUSE, ACTION_PIN, null -> {
+            ACTION_PAUSE -> {
+                controlListener?.invoke("pause")
+                updateNotification(paused = true)
+                return START_STICKY
+            }
+            ACTION_RESUME -> {
+                controlListener?.invoke("resume")
+                updateNotification(paused = false)
+                return START_STICKY
+            }
+            ACTION_START, null -> {
                 ensureNeutralChannel()
-                val notification = buildNeutralNotification()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                    )
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
+                acquireWakeLock()
+                val notification = buildNeutralNotification(paused = false)
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        startForeground(
+                            NOTIFICATION_ID,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                        )
+                    } else {
+                        startForeground(NOTIFICATION_ID, notification)
+                    }
+                    isRunning = true
+                } catch (_: Throwable) {
+                    // Android 14+ throws SecurityException if RECORD_AUDIO is missing or FGS start is blocked
+                    isRunning = false
+                    releaseWakeLock()
+                    stopSelf()
+                    return START_NOT_STICKY
                 }
             }
         }
         return START_STICKY
     }
 
+    override fun onDestroy() {
+        isRunning = false
+        releaseWakeLock()
+        super.onDestroy()
+    }
+
+    private fun acquireWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) return
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AuriTolk::OfflineLiveAudio")
+            wl.setReferenceCounted(false)
+            // Safe 4-hour maximum bound so battery can never leak indefinitely
+            wl.acquire(4L * 60L * 60L * 1000L)
+            wakeLock = wl
+        } catch (_: Throwable) {
+            // Non-fatal on restricted OEM builds
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        } catch (_: Throwable) {
+            // Ignore
+        }
+        wakeLock = null
+    }
+
+    private fun updateNotification(paused: Boolean) {
+        try {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            manager.notify(NOTIFICATION_ID, buildNeutralNotification(paused))
+        } catch (_: Throwable) {
+            // Ignore
+        }
+    }
+
     private fun ensureNeutralChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val manager = getSystemService(NotificationManager::class.java)
+            val manager = getSystemService(NotificationManager::class.java) ?: return
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 "AuriTolk Active Audio",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Neutral lock-screen controls while offline audio processing is active."
+                description = "Neutral lock-screen controls while 100% offline live translation runs in background."
                 setShowBadge(false)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
@@ -79,26 +159,43 @@ class AuriTolkAudioService : Service() {
         )
     }
 
-    private fun buildNeutralNotification(): Notification {
+    private fun openAppPendingIntent(): PendingIntent {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        return PendingIntent.getActivity(
+            this,
+            40,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun buildNeutralNotification(paused: Boolean): Notification {
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
+        val toggleAction = if (paused) ACTION_RESUME else ACTION_PAUSE
+        val toggleLabel = if (paused) "Resume" else "Pause"
+        val subtitle = if (paused) {
+            "100% Offline Audio Paused"
+        } else {
+            "100% Offline Live Translation Active (RAM Only)"
+        }
         return builder
             .setContentTitle("AuriTolk — Active")
-            .setContentText("100% Offline RAM Audio Processing")
+            .setContentText(subtitle)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentIntent(openAppPendingIntent())
             .setOngoing(true)
             .addAction(
-                Notification.Action.Builder(null as Icon?, "Pause", actionPendingIntent(ACTION_PAUSE, 1)).build()
+                Notification.Action.Builder(null as Icon?, toggleLabel, actionPendingIntent(toggleAction, 1)).build()
             )
             .addAction(
-                Notification.Action.Builder(null as Icon?, "Pin", actionPendingIntent(ACTION_PIN, 2)).build()
-            )
-            .addAction(
-                Notification.Action.Builder(null as Icon?, "Stop", actionPendingIntent(ACTION_STOP, 3)).build()
+                Notification.Action.Builder(null as Icon?, "Stop", actionPendingIntent(ACTION_STOP, 2)).build()
             )
             .build()
     }

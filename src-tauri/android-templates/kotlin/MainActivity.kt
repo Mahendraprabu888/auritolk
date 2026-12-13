@@ -16,6 +16,7 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Base64
+import android.util.Log
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.core.app.ActivityCompat
@@ -34,7 +35,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 
 /**
  * Custom Tauri v2 Android MainActivity for AuriTolk:
@@ -49,7 +52,10 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
     companion object {
+        private const val TAG_MAIN = "AuriTolkMain"
         private const val REQ_RECORD_AUDIO = 4401
+        private const val REQ_CAMERA = 4402
+        private const val REQ_POST_NOTIFICATIONS = 4403
         // Recognizer compatibility tiers:
         // 0 = API 31+ strict on-device recognizer + EXTRA_PREFER_OFFLINE + requested language
         // 1 = Standard device recognizer + EXTRA_PREFER_OFFLINE + requested language
@@ -80,10 +86,31 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
     private var ttsSafetyReleaseRunnable: Runnable? = null
 
     private var whisperEngine: AuriTolkWhisperEngine? = null
+    private var audioRouter: AuriTolkAudioRouter? = null
+    private var ocrEngine: AuriTolkOcrEngine? = null
     @Volatile
     private var usingWhisperStt: Boolean = false
     @Volatile
     private var sttTargetLangHint: String = "en"
+    @Volatile
+    private var isAppInForeground: Boolean = true
+    @Volatile
+    private var liveSessionMode: String = "conversation" // listening | conversation | text-only | meeting
+    @Volatile
+    private var liveUserLang: String = "en"
+    @Volatile
+    private var livePartnerLang: String = "auto"
+    @Volatile
+    private var liveLastPartnerLang: String = ""
+    @Volatile
+    private var liveTtsRate: Float = 1.0f
+    @Volatile
+    private var liveSpeakAloud: Boolean = true
+    @Volatile
+    private var pausedForCallOrNotification: Boolean = false
+    @Volatile
+    private var requestedPostNotificationsOnce: Boolean = false
+    private val bufferedBgTurns = ConcurrentLinkedQueue<JSONObject>()
 
     private var speechRecognizer: SpeechRecognizer? = null
     @Volatile
@@ -129,10 +156,33 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
             null
         }
         try {
+            audioRouter = AuriTolkAudioRouter(applicationContext) { pausedForCall ->
+                pausedForCallOrNotification = pausedForCall
+                if (pausedForCall) {
+                    try {
+                        tts?.stop()
+                    } catch (_: Throwable) {
+                        // Ignore
+                    }
+                    ttsSpeaking = false
+                }
+                emitJsEvent(
+                    "auritolk-bg-control",
+                    JSONObject().put("action", if (pausedForCall) "call-pause" else "call-resume")
+                )
+            }
+            ocrEngine = AuriTolkOcrEngine()
+            AuriTolkAudioService.controlListener = { action ->
+                handleBackgroundControlAction(action)
+            }
+        } catch (_: Throwable) {
+            // Non-fatal fallback
+        }
+        try {
             val engine = AuriTolkWhisperEngine(
                 applicationContext,
                 object : AuriTolkWhisperEngine.Callbacks {
-                    override fun isTtsSpeaking(): Boolean = ttsSpeaking
+                    override fun isTtsSpeaking(): Boolean = ttsSpeaking || pausedForCallOrNotification
 
                     override fun hasLocalMlKitPack(isoLang: String): Boolean {
                         val clean = isoLang.trim().lowercase(Locale.ROOT)
@@ -148,11 +198,15 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
                     }
 
                     override fun onRms(sessionId: String, level: Double) {
-                        emitSttEvent("auritolk-stt-rms", sessionId, JSONObject().put("level", level))
+                        if (isAppInForeground) {
+                            emitSttEvent("auritolk-stt-rms", sessionId, JSONObject().put("level", level))
+                        }
                     }
 
                     override fun onPartial(sessionId: String, text: String) {
-                        emitSttEvent("auritolk-stt-partial", sessionId, JSONObject().put("text", text))
+                        if (isAppInForeground) {
+                            emitSttEvent("auritolk-stt-partial", sessionId, JSONObject().put("text", text))
+                        }
                     }
 
                     override fun onFinal(
@@ -161,13 +215,19 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
                         detectedLang: String,
                         englishFallback: String
                     ) {
-                        val payload = JSONObject()
-                            .put("text", text)
-                            .put("detectedLang", detectedLang)
-                        if (englishFallback.isNotEmpty()) {
-                            payload.put("englishText", englishFallback)
+                        if (isAppInForeground) {
+                            val payload = JSONObject()
+                                .put("text", text)
+                                .put("detectedLang", detectedLang)
+                            if (englishFallback.isNotEmpty()) {
+                                payload.put("englishText", englishFallback)
+                            }
+                            emitSttEvent("auritolk-stt-final", sessionId, payload)
+                        } else {
+                            // Approach A: Execute full on-device translate + private/speaker TTS natively
+                            // while screen is locked or app is minimized, and buffer turn for UI resume!
+                            handleBackgroundFinalTurn(text, detectedLang, englishFallback)
                         }
-                        emitSttEvent("auritolk-stt-final", sessionId, payload)
                     }
 
                     override fun onError(sessionId: String, code: String, message: String) {
@@ -183,15 +243,35 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
                 }
             )
             whisperEngine = engine
-            if (pendingQuickAction == "whisper_selftest") {
-                pendingQuickAction = null
-                Thread({ engine.runSelfTest() }, "AuriTolk-WhisperSelfTest").apply { isDaemon = true }.start()
-            } else {
-                mainHandler.postDelayed({ engine.prewarmAsync() }, 1200L)
+            when (pendingQuickAction) {
+                "whisper_selftest" -> {
+                    pendingQuickAction = null
+                    Thread({ engine.runSelfTest() }, "AuriTolk-WhisperSelfTest").apply { isDaemon = true }.start()
+                }
+                "fgs_selftest" -> {
+                    pendingQuickAction = null
+                    runFgsSelfTest()
+                }
+                else -> {
+                    mainHandler.postDelayed({ engine.prewarmAsync() }, 1200L)
+                }
             }
         } catch (_: Throwable) {
             whisperEngine = null
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        isAppInForeground = true
+        if (bufferedBgTurns.isNotEmpty()) {
+            emitJsEvent("auritolk-bg-sync", JSONObject().put("count", bufferedBgTurns.size))
+        }
+    }
+
+    override fun onPause() {
+        isAppInForeground = false
+        super.onPause()
     }
 
     override fun onInit(status: Int) {
@@ -249,6 +329,10 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
             Thread({ whisperEngine?.runSelfTest() }, "AuriTolk-WhisperSelfTest").apply { isDaemon = true }.start()
             return
         }
+        if (action == "fgs_selftest") {
+            runFgsSelfTest()
+            return
+        }
         if (!action.isNullOrBlank()) {
             val wv = appWebView
             if (wv != null) {
@@ -289,11 +373,20 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
                         .put("message", "Microphone permission denied. Allow Microphone in Android App Settings.")
                 )
             }
+        } else if (requestCode == REQ_CAMERA) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            emitJsEvent("auritolk-camera-permission", JSONObject().put("granted", granted))
         }
     }
 
     override fun onDestroy() {
+        AuriTolkAudioService.controlListener = null
         stopSpeechOnMainThread(null, false)
+        stopBackgroundServiceInternal()
+        audioRouter?.resetToNormal()
+        audioRouter = null
+        ocrEngine?.release()
+        ocrEngine = null
         whisperEngine?.release()
         whisperEngine = null
         ttsSafetyReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -809,6 +902,287 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
         }
     }
 
+    private fun startBackgroundServiceInternal(): Boolean {
+        // Android 14-16+ strictly requires RECORD_AUDIO before starting a microphone Foreground Service
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !requestedPostNotificationsOnce &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestedPostNotificationsOnce = true
+            runOnUiThread {
+                try {
+                    ActivityCompat.requestPermissions(
+                        this,
+                        arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                        REQ_POST_NOTIFICATIONS
+                    )
+                } catch (_: Throwable) {
+                    // Non-fatal
+                }
+            }
+        }
+        return try {
+            pausedForCallOrNotification = false
+            val intent = Intent(this, AuriTolkAudioService::class.java).apply {
+                action = AuriTolkAudioService.ACTION_START
+            }
+            ContextCompat.startForegroundService(this, intent)
+            audioRouter?.requestSessionAudioFocus()
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG_MAIN, "Foreground service start deferred: ${t.message}")
+            false
+        }
+    }
+
+    private fun stopBackgroundServiceInternal() {
+        pausedForCallOrNotification = false
+        try {
+            if (AuriTolkAudioService.isRunning) {
+                val intent = Intent(this, AuriTolkAudioService::class.java).apply {
+                    action = AuriTolkAudioService.ACTION_STOP
+                }
+                startService(intent)
+            }
+        } catch (_: Throwable) {
+            // Ignore
+        }
+        audioRouter?.resetToNormal()
+    }
+
+    private fun handleBackgroundControlAction(action: String) {
+        when (action) {
+            "pause" -> {
+                pausedForCallOrNotification = true
+                runOnUiThread {
+                    try {
+                        tts?.stop()
+                    } catch (_: Throwable) {
+                        // Ignore
+                    }
+                    ttsSpeaking = false
+                }
+                emitJsEvent("auritolk-bg-control", JSONObject().put("action", "pause"))
+            }
+            "resume" -> {
+                pausedForCallOrNotification = false
+                emitJsEvent("auritolk-bg-control", JSONObject().put("action", "resume"))
+            }
+            "stop" -> {
+                pausedForCallOrNotification = false
+                runOnUiThread {
+                    stopSpeechOnMainThread(null, flush = false)
+                    try {
+                        tts?.stop()
+                    } catch (_: Throwable) {
+                        // Ignore
+                    }
+                    ttsSpeaking = false
+                    audioRouter?.resetToNormal()
+                }
+                emitJsEvent("auritolk-bg-control", JSONObject().put("action", "stop"))
+            }
+        }
+    }
+
+    private fun runFgsSelfTest() {
+        mainHandler.post {
+            val started = startBackgroundServiceInternal()
+            mainHandler.postDelayed({
+                if (started && AuriTolkAudioService.isRunning) {
+                    Log.i(TAG_MAIN, "AURITOLK_FGS_SELFTEST_OK foregroundService=running")
+                } else {
+                    Log.e(TAG_MAIN, "AURITOLK_FGS_SELFTEST_FAIL started=$started running=${AuriTolkAudioService.isRunning}")
+                }
+                stopBackgroundServiceInternal()
+            }, 1400L)
+        }
+    }
+
+    private fun handleBackgroundFinalTurn(
+        text: String,
+        detectedLang: String,
+        englishFallback: String
+    ) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+
+        val src = detectedLang.trim().lowercase(Locale.ROOT).substringBefore('-').ifBlank { "en" }
+        val user = liveUserLang.ifBlank { "en" }
+        val partner = livePartnerLang.ifBlank { "auto" }
+        val mode = liveSessionMode
+
+        val side: String
+        val dst: String
+        if (mode == "conversation") {
+            if (src == user) {
+                side = "you"
+                dst = if (partner != "auto") partner else liveLastPartnerLang.ifBlank { user }
+            } else {
+                side = "partner"
+                liveLastPartnerLang = src
+                dst = user
+            }
+        } else {
+            side = "partner"
+            if (src != user) {
+                liveLastPartnerLang = src
+            }
+            dst = user
+        }
+
+        if (src == dst) {
+            finishBackgroundTurn(mode, side, src, dst, clean, clean)
+            return
+        }
+
+        // Instant zero-download offline fallback when translating any of 99 languages -> English
+        if (dst == "en" && englishFallback.isNotBlank() && !cachedDownloadedPacksJson.contains("\"$src\"")) {
+            finishBackgroundTurn(mode, side, src, dst, clean, englishFallback.trim())
+            return
+        }
+
+        val mlSrc = normalizeToMlKitLang(src)
+        val mlDst = normalizeToMlKitLang(dst)
+        if (mlSrc == null || mlDst == null) {
+            val fallbackText = if (dst == "en" && englishFallback.isNotBlank()) englishFallback.trim() else clean
+            finishBackgroundTurn(mode, side, src, dst, clean, fallbackText)
+            return
+        }
+
+        try {
+            val key = "$mlSrc->$mlDst"
+            val translator = translators.getOrPut(key) {
+                Translation.getClient(
+                    TranslatorOptions.Builder()
+                        .setSourceLanguage(mlSrc)
+                        .setTargetLanguage(mlDst)
+                        .build()
+                )
+            }
+            val conditions = DownloadConditions.Builder().build()
+            translator.downloadModelIfNeeded(conditions)
+                .addOnSuccessListener {
+                    translator.translate(clean)
+                        .addOnSuccessListener { translated ->
+                            finishBackgroundTurn(mode, side, src, dst, clean, translated.ifBlank { clean })
+                        }
+                        .addOnFailureListener {
+                            val fb = if (dst == "en" && englishFallback.isNotBlank()) englishFallback.trim() else clean
+                            finishBackgroundTurn(mode, side, src, dst, clean, fb)
+                        }
+                }
+                .addOnFailureListener {
+                    val fb = if (dst == "en" && englishFallback.isNotBlank()) englishFallback.trim() else clean
+                    finishBackgroundTurn(mode, side, src, dst, clean, fb)
+                }
+        } catch (_: Throwable) {
+            val fb = if (dst == "en" && englishFallback.isNotBlank()) englishFallback.trim() else clean
+            finishBackgroundTurn(mode, side, src, dst, clean, fb)
+        }
+    }
+
+    private fun finishBackgroundTurn(
+        mode: String,
+        side: String,
+        srcLang: String,
+        dstLang: String,
+        original: String,
+        translated: String
+    ) {
+        val turn = JSONObject()
+            .put("id", UUID.randomUUID().toString())
+            .put("timestampMs", System.currentTimeMillis())
+            .put("mode", mode)
+            .put("side", side)
+            .put("sourceLang", srcLang)
+            .put("targetLang", dstLang)
+            .put("original", original)
+            .put("translated", translated)
+
+        while (bufferedBgTurns.size >= 100) {
+            bufferedBgTurns.poll()
+        }
+        bufferedBgTurns.add(turn)
+
+        if (liveSpeakAloud && mode != "text-only" && !pausedForCallOrNotification) {
+            speakInternal(translated, isoToBcp47(dstLang), liveTtsRate)
+        }
+    }
+
+    private fun isoToBcp47(iso: String): String {
+        return when (iso.trim().lowercase(Locale.ROOT).substringBefore('-')) {
+            "en" -> "en-US"
+            "zh" -> "zh-CN"
+            "ja" -> "ja-JP"
+            "ko" -> "ko-KR"
+            "ms" -> "ms-MY"
+            "id" -> "id-ID"
+            "ta" -> "ta-IN"
+            "hi" -> "hi-IN"
+            "ar" -> "ar-SA"
+            "th" -> "th-TH"
+            "vi" -> "vi-VN"
+            "tl", "fil" -> "fil-PH"
+            "es" -> "es-ES"
+            "fr" -> "fr-FR"
+            "de" -> "de-DE"
+            "pt" -> "pt-BR"
+            "ru" -> "ru-RU"
+            else -> iso.ifBlank { "en-US" }
+        }
+    }
+
+    private fun speakInternal(text: String, bcp47: String, rate: Float): Boolean {
+        val clean = text.trim()
+        if (clean.isEmpty() || !ttsReady) return false
+        val engine = tts ?: return false
+        val clampedRate = rate.coerceIn(0.7f, 1.5f)
+        val utteranceId = "auritolk-${System.currentTimeMillis()}"
+        runOnUiThread {
+            try {
+                ttsSpeaking = true
+                pendingRestartRunnable?.let { mainHandler.removeCallbacks(it) }
+                pendingRestartRunnable = null
+                try {
+                    speechRecognizer?.cancel()
+                } catch (_: Exception) {
+                    // Ignore
+                }
+
+                // Refresh active earpiece/headphones/speaker route right before speaking (handles live BT connect/disconnect)
+                audioRouter?.let { router ->
+                    val current = router.getStatusJson().optString("requestedRoute", "speaker")
+                    router.applyRoute(current, engine)
+                }
+
+                val locale = Locale.forLanguageTag(if (bcp47.isBlank()) "en-US" else bcp47)
+                val langRes = engine.setLanguage(locale)
+                if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    engine.setLanguage(Locale.US)
+                }
+                engine.setSpeechRate(clampedRate)
+                engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+
+                ttsSafetyReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
+                val maxDurationMs = ((clean.length * 85L) / clampedRate).toLong().coerceIn(2500L, 12000L)
+                val safety = Runnable {
+                    if (ttsSpeaking) {
+                        handleTtsPlaybackFinished(utteranceId)
+                    }
+                }
+                ttsSafetyReleaseRunnable = safety
+                mainHandler.postDelayed(safety, maxDurationMs)
+            } catch (_: Exception) {
+                handleTtsPlaybackFinished(utteranceId)
+            }
+        }
+        return true
+    }
+
     inner class AuriTolkAndroidBridge {
         @JavascriptInterface
         fun setSpeechTargetLanguage(targetLang: String) {
@@ -999,42 +1373,99 @@ class MainActivity : TauriActivity(), TextToSpeech.OnInitListener {
 
         @JavascriptInterface
         fun speak(text: String, bcp47: String, rate: Float): Boolean {
-            val clean = text.trim()
-            if (clean.isEmpty() || !ttsReady) return false
-            val engine = tts ?: return false
-            val clampedRate = rate.coerceIn(0.7f, 1.5f)
-            val utteranceId = "auritolk-${System.currentTimeMillis()}"
+            return speakInternal(text, bcp47, rate)
+        }
+
+        @JavascriptInterface
+        fun setLiveSessionConfig(
+            mode: String,
+            userLang: String,
+            partnerLang: String,
+            ttsRate: Float,
+            speakAloud: Boolean
+        ) {
+            liveSessionMode = mode.trim().lowercase(Locale.ROOT).ifBlank { "conversation" }
+            liveUserLang = userLang.trim().lowercase(Locale.ROOT).substringBefore('-').ifBlank { "en" }
+            livePartnerLang = partnerLang.trim().lowercase(Locale.ROOT).substringBefore('-').ifBlank { "auto" }
+            liveTtsRate = ttsRate.coerceIn(0.7f, 1.5f)
+            liveSpeakAloud = speakAloud
+        }
+
+        @JavascriptInterface
+        fun setAudioOutputRoute(route: String): String {
+            val status = audioRouter?.applyRoute(route, tts)
+                ?: JSONObject()
+                    .put("requestedRoute", route)
+                    .put("activeRoute", "speaker")
+                    .put("headphonesConnected", false)
+            emitJsEvent("auritolk-audio-route", status)
+            return status.toString()
+        }
+
+        @JavascriptInterface
+        fun getAudioOutputStatus(): String {
+            return (audioRouter?.getStatusJson()
+                ?: JSONObject()
+                    .put("requestedRoute", "speaker")
+                    .put("activeRoute", "speaker")
+                    .put("headphonesConnected", false)).toString()
+        }
+
+        @JavascriptInterface
+        fun startBackgroundAudioService(): Boolean {
+            return startBackgroundServiceInternal()
+        }
+
+        @JavascriptInterface
+        fun stopBackgroundAudioService(): Boolean {
+            stopBackgroundServiceInternal()
+            return true
+        }
+
+        @JavascriptInterface
+        fun isBackgroundAudioServiceRunning(): Boolean {
+            return AuriTolkAudioService.isRunning
+        }
+
+        @JavascriptInterface
+        fun consumeBufferedBackgroundTurns(): String {
+            val arr = JSONArray()
+            while (true) {
+                val item = bufferedBgTurns.poll() ?: break
+                arr.put(item)
+            }
+            return arr.toString()
+        }
+
+        @JavascriptInterface
+        fun hasCameraPermission(): Boolean {
+            return ContextCompat.checkSelfPermission(
+                this@MainActivity,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+
+        @JavascriptInterface
+        fun requestCameraPermission(): Boolean {
+            if (hasCameraPermission()) {
+                emitJsEvent("auritolk-camera-permission", JSONObject().put("granted", true))
+                return true
+            }
             runOnUiThread {
-                try {
-                    ttsSpeaking = true
-                    pendingRestartRunnable?.let { mainHandler.removeCallbacks(it) }
-                    pendingRestartRunnable = null
-                    try {
-                        speechRecognizer?.cancel()
-                    } catch (_: Exception) {
-                        // Ignore
-                    }
+                ActivityCompat.requestPermissions(
+                    this@MainActivity,
+                    arrayOf(Manifest.permission.CAMERA),
+                    REQ_CAMERA
+                )
+            }
+            return false
+        }
 
-                    val locale = Locale.forLanguageTag(if (bcp47.isBlank()) "en-US" else bcp47)
-                    val langRes = engine.setLanguage(locale)
-                    if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
-                        engine.setLanguage(Locale.US)
-                    }
-                    engine.setSpeechRate(clampedRate)
-                    engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
-
-                    ttsSafetyReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
-                    val maxDurationMs = ((clean.length * 85L) / clampedRate).toLong().coerceIn(2500L, 12000L)
-                    val safety = Runnable {
-                        if (ttsSpeaking) {
-                            handleTtsPlaybackFinished(utteranceId)
-                        }
-                    }
-                    ttsSafetyReleaseRunnable = safety
-                    mainHandler.postDelayed(safety, maxDurationMs)
-                } catch (_: Exception) {
-                    handleTtsPlaybackFinished(utteranceId)
-                }
+        @JavascriptInterface
+        fun recognizeImageText(reqId: String, base64Image: String, scriptHint: String): Boolean {
+            val engine = ocrEngine ?: return false
+            engine.recognizeBase64Image(reqId, base64Image, scriptHint) { payload ->
+                emitJsEvent("auritolk-ocr-result", payload)
             }
             return true
         }

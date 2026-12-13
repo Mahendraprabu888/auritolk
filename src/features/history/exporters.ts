@@ -78,7 +78,15 @@ export function exportAsMarkdown(session: MeetingSession): ExportArtifact {
     `# ${session.title}`,
     '',
     `- **App:** AuriTolk (100% Offline)`,
-    `- **Mode:** ${session.mode === 'interpreter' ? 'Voice-to-Voice Interpreter' : 'Live Meeting Studio'}`,
+    `- **Mode:** ${
+      session.mode === 'interpreter'
+        ? 'Voice-to-Voice Interpreter'
+        : session.mode === 'text'
+          ? 'Offline Text Translation'
+          : session.mode === 'camera'
+            ? 'Offline Camera OCR Translation'
+            : 'Live Meeting Studio'
+    }`,
     `- **Date:** ${formatIsoDate(session.createdAtMs)}`,
     `- **Target Language:** ${targetLang.name} (${targetLang.nativeName})`,
     '',

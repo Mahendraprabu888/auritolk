@@ -203,6 +203,7 @@ export function MeetingStudioView({
   useEffect(() => {
     return () => {
       speechRef.current?.stop();
+      getAndroidNativeBridge()?.stopBackgroundAudioService?.();
       void wakeLockRef.current.release();
       ttsAdapter.stop();
     };
@@ -325,11 +326,21 @@ export function MeetingStudioView({
     if (!startedAtMs) setStartedAtMs(Date.now());
     setStatus('live');
     void wakeLockRef.current.acquire();
+    const bridge = getAndroidNativeBridge();
+    bridge?.setLiveSessionConfig?.(
+      'meeting',
+      targetLangRef.current,
+      sourceLangRef.current,
+      settingsRef.current.ttsSpeed,
+      earbudDubbingRef.current,
+    );
+    bridge?.startBackgroundAudioService?.();
     await startLiveSpeechCapture(sourceLangRef.current);
   };
 
   const pauseSession = () => {
     speechRef.current?.stop();
+    getAndroidNativeBridge()?.stopBackgroundAudioService?.();
     void wakeLockRef.current.release();
     setMicLevel(0);
     setSystemLevel(0);
@@ -359,6 +370,7 @@ export function MeetingStudioView({
 
   const stopAndFinalize = async (saveToVault: boolean) => {
     speechRef.current?.stop();
+    getAndroidNativeBridge()?.stopBackgroundAudioService?.();
     void wakeLockRef.current.release();
     ttsAdapter.stop();
     setMicLevel(0);

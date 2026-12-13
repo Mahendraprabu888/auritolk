@@ -68,9 +68,42 @@ export class AntiEchoGate {
   }
 }
 
+export interface AndroidAudioRouteStatus {
+  requestedRoute: 'auto-private' | 'earpiece' | 'headphones' | 'speaker';
+  activeRoute: 'earpiece' | 'headphones' | 'speaker';
+  headphonesConnected: boolean;
+}
+
+export interface AndroidBufferedBgTurn {
+  id: string;
+  timestampMs: number;
+  mode: string;
+  side: 'you' | 'partner';
+  sourceLang: string;
+  targetLang: string;
+  original: string;
+  translated: string;
+}
+
 export interface AndroidNativeBridge {
   setSpeechTargetLanguage?: (targetLang: string) => void;
   getSpeechEngineInfo?: () => string;
+  setLiveSessionConfig?: (
+    mode: string,
+    userLang: string,
+    partnerLang: string,
+    ttsRate: number,
+    speakAloud: boolean,
+  ) => void;
+  setAudioOutputRoute?: (route: string) => string;
+  getAudioOutputStatus?: () => string;
+  startBackgroundAudioService?: () => boolean;
+  stopBackgroundAudioService?: () => boolean;
+  isBackgroundAudioServiceRunning?: () => boolean;
+  consumeBufferedBackgroundTurns?: () => string;
+  hasCameraPermission?: () => boolean;
+  requestCameraPermission?: () => boolean;
+  recognizeImageText?: (reqId: string, base64Image: string, scriptHint: string) => boolean;
   startSpeechRecognition?: (
     sessionId: string,
     langBcp47: string,

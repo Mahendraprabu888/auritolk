@@ -60,8 +60,33 @@ if [ -z "$WHISPER_OK" ]; then
 fi
 echo "Verified real native whisper.cpp (libauritolk_whisper.so + ggml-tiny-q5_1.bin) inference on Android 14!"
 
-echo "=== Granting RECORD_AUDIO & testing Widget deep links + touch interaction ==="
+echo "=== Granting RECORD_AUDIO & CAMERA + verifying Android 14 Foreground Service Background Operation ==="
 adb shell pm grant com.auritolk.app android.permission.RECORD_AUDIO
+adb shell pm grant com.auritolk.app android.permission.CAMERA || true
+adb shell am start -W -n com.auritolk.app/.MainActivity -e auritolk_quick_action fgs_selftest
+FGS_OK=""
+for _ in $(seq 1 10); do
+  sleep 1
+  FGS_LOG=$(adb logcat -d -s AuriTolkMain:I || true)
+  if echo "$FGS_LOG" | grep -q "AURITOLK_FGS_SELFTEST_OK"; then
+    FGS_OK="1"
+    echo "$FGS_LOG" | grep "AURITOLK_FGS_SELFTEST_OK" | tail -n 1
+    break
+  fi
+  if echo "$FGS_LOG" | grep -q "AURITOLK_FGS_SELFTEST_FAIL"; then
+    echo "FOREGROUND SERVICE SELF-TEST FAILED ON ANDROID 14 EMULATOR:"
+    echo "$FGS_LOG"
+    exit 1
+  fi
+done
+if [ -z "$FGS_OK" ]; then
+  echo "FOREGROUND SERVICE SELF-TEST TIMED OUT ON ANDROID 14 EMULATOR!"
+  adb logcat -d -s AuriTolkMain:V AndroidRuntime:E | tail -n 40
+  exit 1
+fi
+echo "Verified Android 14 FOREGROUND_SERVICE_TYPE_MICROPHONE Background Operation cleanly!"
+
+echo "=== Testing Widget deep links + touch interaction ==="
 for action in interpreter bridge history meeting; do
   adb shell am start -W -n com.auritolk.app/.MainActivity -e auritolk_quick_action "$action"
   sleep 2

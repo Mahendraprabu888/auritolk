@@ -14,6 +14,8 @@ import { copySummaryWithPrivacy, exportAsDocx, shareOrDownloadArtifact } from '.
 import { VoiceInterpreterView } from './features/interpreter/VoiceInterpreterView';
 import { MeetingStudioView } from './features/meeting/MeetingStudioView';
 import { ModelsPrivacyView } from './features/models/ModelsPrivacyView';
+import { TextTranslateView } from './features/text/TextTranslateView';
+import { CameraTranslateView } from './features/camera/CameraTranslateView';
 import { detectPlatform } from './adapters/platform';
 import { App } from './App';
 // @ts-expect-error ESM script without .d.ts
@@ -646,7 +648,10 @@ describe('Cross-Platform QA Hardening Suite', () => {
       expect(finalManifest).toContain('android:allowBackup="false"');
       expect(finalManifest).toContain('android.permission.RECORD_AUDIO');
       expect(finalManifest).toContain('android.permission.MODIFY_AUDIO_SETTINGS');
+      expect(finalManifest).toContain('android.permission.CAMERA');
+      expect(finalManifest).toContain('android.permission.WAKE_LOCK');
       expect(finalManifest).toContain('android.hardware.microphone');
+      expect(finalManifest).toContain('android.hardware.camera.any');
       expect(finalManifest).toContain('android.speech.RecognitionService');
       expect(finalManifest).toContain('android.intent.action.TTS_SERVICE');
       expect(finalManifest).toContain('.AuriTolkAudioService');
@@ -656,6 +661,11 @@ describe('Cross-Platform QA Hardening Suite', () => {
       const finalGradle = readFileSync(join(androidApp, 'build.gradle.kts'), 'utf8');
       expect(finalGradle.match(/com\.google\.mlkit:language-id:17\.0\.6/g)?.length).toBe(1);
       expect(finalGradle.match(/com\.google\.mlkit:translate:17\.0\.3/g)?.length).toBe(1);
+      expect(finalGradle.match(/com\.google\.mlkit:text-recognition:16\.0\.1/g)?.length).toBe(1);
+      expect(finalGradle.match(/com\.google\.mlkit:text-recognition-chinese:16\.0\.1/g)?.length).toBe(1);
+      expect(finalGradle.match(/com\.google\.mlkit:text-recognition-japanese:16\.0\.1/g)?.length).toBe(1);
+      expect(finalGradle.match(/com\.google\.mlkit:text-recognition-korean:16\.0\.1/g)?.length).toBe(1);
+      expect(finalGradle.match(/com\.google\.mlkit:text-recognition-devanagari:16\.0\.1/g)?.length).toBe(1);
       expect(finalGradle.match(/noCompress \+= "bin"/g)?.length).toBe(1);
 
       const finalProguard = readFileSync(join(androidApp, 'proguard-rules.pro'), 'utf8');
@@ -678,6 +688,8 @@ describe('Cross-Platform QA Hardening Suite', () => {
       expect(mainKt).toContain('translateText');
       expect(existsSync(join(androidMain, 'java/com/auritolk/app/AuriTolkWhisperNative.kt'))).toBe(true);
       expect(existsSync(join(androidMain, 'java/com/auritolk/app/AuriTolkWhisperEngine.kt'))).toBe(true);
+      expect(existsSync(join(androidMain, 'java/com/auritolk/app/AuriTolkAudioRouter.kt'))).toBe(true);
+      expect(existsSync(join(androidMain, 'java/com/auritolk/app/AuriTolkOcrEngine.kt'))).toBe(true);
     } finally {
       rmSync(fakeRoot, { recursive: true, force: true });
     }
@@ -752,5 +764,182 @@ describe('Cross-Platform QA Hardening Suite', () => {
       expect(screen.getByText('We went hiking in a suburban park.')).toBeInTheDocument();
     });
     expect(speakMock).toHaveBeenCalledWith('We went hiking in a suburban park.', 'en-US', 1.0);
+  });
+
+  it('VoiceInterpreterView supports Listening (earpiece + background FGS), Hands-Free Conversation auto-turn, and silent Text Only mode', async () => {
+    let lastSid = '';
+    const routeCalls: string[] = [];
+    const bgStartMock = vi.fn(() => true);
+    const bgStopMock = vi.fn(() => true);
+    const speakMock = vi.fn(() => {
+      queueMicrotask(() => {
+        window.dispatchEvent(new CustomEvent('auritolk-tts-done', { detail: { utteranceId: 'u-mode' } }));
+      });
+      return true;
+    });
+
+    (window as unknown as Record<string, unknown>).__AURITOLK_ANDROID__ = {
+      getSpeechEngineInfo: () => 'whisper-on-device',
+      setSpeechTargetLanguage: vi.fn(),
+      setLiveSessionConfig: vi.fn(),
+      setAudioOutputRoute: vi.fn((route: string) => {
+        routeCalls.push(route);
+        return JSON.stringify({
+          requestedRoute: route,
+          activeRoute: route === 'auto-private' ? 'earpiece' : route,
+          headphonesConnected: false,
+        });
+      }),
+      getAudioOutputStatus: () =>
+        JSON.stringify({ requestedRoute: 'speaker', activeRoute: 'speaker', headphonesConnected: false }),
+      startBackgroundAudioService: bgStartMock,
+      stopBackgroundAudioService: bgStopMock,
+      startSpeechRecognition: vi.fn((sid: string) => {
+        lastSid = sid;
+        return true;
+      }),
+      stopSpeechRecognition: vi.fn(),
+      listDownloadedLanguagePacks: () => '["en"]',
+      speak: speakMock,
+      stopTts: vi.fn(),
+    };
+
+    const gate = new AntiEchoGate(0);
+    const tts = new OfflineWebSpeechTtsAdapter(gate);
+
+    render(
+      <VoiceInterpreterView
+        settings={DEFAULT_PRIVACY_SETTINGS}
+        ttsAdapter={tts}
+        antiEchoGate={gate}
+        autoStartTrigger={0}
+        onUpdateSettings={async () => undefined}
+        onSessionSaved={async () => undefined}
+      />,
+    );
+
+    // 1. Listening Mode -> routes privately to Phone Earpiece & starts Android Background Foreground Service
+    fireEvent.click(screen.getByRole('tab', { name: /Listening/i }));
+    expect(routeCalls).toContain('auto-private');
+    fireEvent.click(screen.getByRole('button', { name: /Start Listening Mode/i }));
+    expect(bgStartMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/Background Operation Active/i)).toBeInTheDocument();
+
+    window.dispatchEvent(
+      new CustomEvent('auritolk-stt-final', {
+        detail: {
+          sessionId: lastSid,
+          text: '欢迎来到博物馆。',
+          detectedLang: 'zh',
+          englishText: 'Welcome to the museum.',
+        },
+      }),
+    );
+    await waitFor(() => expect(screen.getByText('Welcome to the museum.')).toBeInTheDocument());
+    expect(speakMock).toHaveBeenCalledWith('Welcome to the museum.', 'en-US', 1.0);
+
+    // 2. Text Only Mode -> strictly ZERO audio played out loud!
+    speakMock.mockClear();
+    fireEvent.click(screen.getByRole('tab', { name: /Text Only/i }));
+    expect(bgStopMock).toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: /Start Text Only Mode/i }));
+    window.dispatchEvent(
+      new CustomEvent('auritolk-stt-final', {
+        detail: {
+          sessionId: lastSid,
+          text: '这里是图书馆。',
+          detectedLang: 'zh',
+          englishText: 'This is the library.',
+        },
+      }),
+    );
+    await waitFor(() => expect(screen.getByText('This is the library.')).toBeInTheDocument());
+    expect(speakMock).not.toHaveBeenCalled();
+  });
+
+  it('TextTranslateView & CameraTranslateView run 100% offline ML Kit translation and 5-script OCR cleanly', async () => {
+    const copyMock = vi.fn(() => true);
+    const savedSessions: MeetingSession[] = [];
+    (window as unknown as Record<string, unknown>).__AURITOLK_ANDROID__ = {
+      copyConcealed: copyMock,
+      speak: vi.fn(() => true),
+      stopTts: vi.fn(),
+      translateText: vi.fn((reqId: string, text: string, _src: string, dst: string) => {
+        queueMicrotask(() => {
+          window.dispatchEvent(
+            new CustomEvent('auritolk-translate-result', {
+              detail: {
+                reqId,
+                detectedLang: 'zh',
+                targetLang: dst,
+                translatedText: text.includes('出口') ? 'Emergency Exit' : 'Where is the airport subway?',
+                engine: 'mlkit-on-device',
+                error: '',
+              },
+            }),
+          );
+        });
+        return true;
+      }),
+      recognizeImageText: vi.fn((reqId: string) => {
+        queueMicrotask(() => {
+          window.dispatchEvent(
+            new CustomEvent('auritolk-ocr-result', {
+              detail: {
+                reqId,
+                text: '紧急出口',
+                script: 'chinese',
+                blocks: [{ text: '紧急出口', lang: 'zh', x: 0.1, y: 0.2, w: 0.4, h: 0.1 }],
+                error: '',
+              },
+            }),
+          );
+        });
+        return true;
+      }),
+    };
+
+    const gate = new AntiEchoGate(0);
+    const tts = new OfflineWebSpeechTtsAdapter(gate);
+
+    const { unmount } = render(
+      <TextTranslateView
+        settings={DEFAULT_PRIVACY_SETTINGS}
+        ttsAdapter={tts}
+        onSessionSaved={async (s) => {
+          savedSessions.push(s);
+        }}
+      />,
+    );
+
+    const input = screen.getByPlaceholderText(/Type or paste text here/i);
+    fireEvent.change(input, { target: { value: '请问去机场的地铁站在哪里？' } });
+    fireEvent.click(screen.getByRole('button', { name: /Translate Offline/i }));
+    await waitFor(() => expect(screen.getByText('Where is the airport subway?')).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: /^Copy$/i }));
+    expect(copyMock).toHaveBeenCalledWith('AuriTolk Text Translation', 'Where is the airport subway?');
+    fireEvent.click(screen.getByRole('button', { name: /Save to Vault/i }));
+    await waitFor(() => expect(savedSessions.length).toBe(1));
+    expect(savedSessions[0]?.mode).toBe('text');
+    unmount();
+
+    // Verify CameraTranslateView offline 5-script OCR via photo import
+    render(
+      <CameraTranslateView
+        settings={DEFAULT_PRIVACY_SETTINGS}
+        ttsAdapter={tts}
+        onSessionSaved={async (s) => {
+          savedSessions.push(s);
+        }}
+      />,
+    );
+
+    const fileInput = screen.getByLabelText(/Import photo or document image/i) as HTMLInputElement;
+    const tinyPng = new File([new Uint8Array([137, 80, 78, 71])], 'sign.png', { type: 'image/png' });
+    fireEvent.change(fileInput, { target: { files: [tinyPng] } });
+
+    await waitFor(() => {
+      expect(screen.getAllByText('Emergency Exit').length).toBeGreaterThanOrEqual(1);
+    });
   });
 });

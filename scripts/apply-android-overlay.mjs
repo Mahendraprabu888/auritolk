@@ -77,6 +77,11 @@ export function applyAndroidOverlay(projectRoot = process.cwd()) {
     const mlKitDeps = [
       'implementation("com.google.mlkit:language-id:17.0.6")',
       'implementation("com.google.mlkit:translate:17.0.3")',
+      'implementation("com.google.mlkit:text-recognition:16.0.1")',
+      'implementation("com.google.mlkit:text-recognition-chinese:16.0.1")',
+      'implementation("com.google.mlkit:text-recognition-japanese:16.0.1")',
+      'implementation("com.google.mlkit:text-recognition-korean:16.0.1")',
+      'implementation("com.google.mlkit:text-recognition-devanagari:16.0.1")',
     ];
     for (const dep of mlKitDeps) {
       if (!gradle.includes(dep)) {
@@ -132,6 +137,8 @@ export function applyAndroidOverlay(projectRoot = process.cwd()) {
     const permissions = [
       'android.permission.RECORD_AUDIO',
       'android.permission.MODIFY_AUDIO_SETTINGS',
+      'android.permission.CAMERA',
+      'android.permission.WAKE_LOCK',
       'android.permission.FOREGROUND_SERVICE',
       'android.permission.FOREGROUND_SERVICE_MICROPHONE',
       'android.permission.POST_NOTIFICATIONS',
@@ -150,6 +157,12 @@ export function applyAndroidOverlay(projectRoot = process.cwd()) {
       manifest = manifest.replace(
         '<application',
         '    <uses-feature android:name="android.hardware.microphone" android:required="false" />\n\n    <application',
+      );
+    }
+    if (!manifest.includes('android.hardware.camera.any')) {
+      manifest = manifest.replace(
+        '<application',
+        '    <uses-feature android:name="android.hardware.camera.any" android:required="false" />\n\n    <application',
       );
     }
 
